@@ -1529,7 +1529,49 @@ fn antigravity_manifest_detects_standalone_esc_cancel_queued_footer_and_multilin
         assert_eq!(same_line_esc.state, AgentState::Working);
         assert_eq!(
             same_line_esc.matched_rule.as_ref().map(|r| r.id.as_str()),
+            Some("esc_cancel_border_working")
+        );
+
+        // Composer draft text quoting dialog/menu hints must not hijack footer or blocker rules.
+        let draft_quotes_permission_while_working = explain(
+            Agent::Antigravity,
+            concat!(
+                "────────────────────────────────────────────────────────────\n",
+                "> explain why it showed\n",
+                "↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n",
+                "────────────────────────────────────────────────────────────\n",
+                "esc to cancel   auto · Gemini Neon · high\n",
+            ),
+        );
+        assert_eq!(
+            draft_quotes_permission_while_working.state,
+            AgentState::Working
+        );
+        assert_eq!(
+            draft_quotes_permission_while_working
+                .matched_rule
+                .as_ref()
+                .map(|r| r.id.as_str()),
             Some("esc_cancel_footer_working")
+        );
+
+        let draft_quotes_permission_while_idle = explain(
+            Agent::Antigravity,
+            concat!(
+                "────────────────────────────────────────────────────────────\n",
+                "> explain why it showed\n",
+                "↑/↓ Navigate · tab Amend · enter Select · tab Complete\n",
+                "────────────────────────────────────────────────────────────\n",
+                "? for shortcuts   auto · Gemini Neon · high\n",
+            ),
+        );
+        assert_eq!(draft_quotes_permission_while_idle.state, AgentState::Idle);
+        assert_eq!(
+            draft_quotes_permission_while_idle
+                .matched_rule
+                .as_ref()
+                .map(|r| r.id.as_str()),
+            Some("idle_footer")
         );
 
         // Multiline draft containing "? for shortcuts" inside the prompt box must not
@@ -1604,17 +1646,24 @@ fn antigravity_manifest_detects_standalone_esc_cancel_queued_footer_and_multilin
             Some("question_prompt")
         );
 
-        // Slash menu with "esc to cancel" stays idle (falls through without matching working).
+        // Slash menu with "esc to cancel" stays idle even when historical spinner text
+        // remains within the last 12 non-empty lines.
         let slash_menu = explain(
             Agent::Antigravity,
             concat!(
+                "Previous output quoted:\n",
+                "⠋ 3/7 steps\n",
                 "/compact   Compact conversation\n",
                 "↑/↓ Navigate · enter Select · tab Complete\n",
                 "esc to cancel\n",
             ),
         );
         assert_eq!(slash_menu.state, AgentState::Idle);
-        assert!(slash_menu.matched_rule.is_none());
+        assert_eq!(
+            slash_menu.matched_rule.as_ref().map(|r| r.id.as_str()),
+            Some("slash_menu_idle")
+        );
+        assert!(slash_menu.visible_idle);
 
         // Idle prompt with "? for shortcuts" overrides both draft "esc to cancel" text and
         // historical braille spinner text within the last 12 lines.
