@@ -17,10 +17,14 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::ipc::LocalStream;
+use crate::protocol::endpoint::{
+    EndpointClientHello, EndpointServerWelcome, ENDPOINT_HELLO_KIND, ENDPOINT_PROTOCOL_GENERATION,
+    ENDPOINT_WELCOME_KIND,
+};
 use crate::protocol::{
-    self, AttachScrollDirection, AttachScrollSource, ClientInputEvent, ClientKeybindings,
-    ClientLaunchMode, ClientMessage, RenderEncoding, ServerMessage, MAX_CLIPBOARD_IMAGE_PAYLOAD,
-    MAX_FRAME_SIZE, MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
+    self, AttachScrollDirection, AttachScrollSource, ClientMessage, ClientPaneInputEvent,
+    RenderEncoding, ServerMessage, MAX_CLIPBOARD_IMAGE_PAYLOAD, MAX_FRAME_SIZE,
+    MAX_GRAPHICS_FRAME_SIZE, PROTOCOL_VERSION,
 };
 
 /// Minimum accepted attached client size.
@@ -37,10 +41,95 @@ const MIN_CLIENT_ROWS: u16 = 1;
 /// and cleanup overhead.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 
+#[cfg(unix)]
+const OBSERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Maximum input payload size (bytes) for a single `ClientMessage::Input`.
 const MAX_INPUT_PAYLOAD: usize = 1024 * 1024; // 1 MB
+const MAX_CLIENT_CONTROL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CLIENT_SHELL_DIMENSION: u16 = 4096;
+const MAX_CLIENT_SHELL_CELLS: u32 = 1_000_000;
+const MAX_CLIENT_CELL_SIZE_PX: u32 = 4096;
+
+fn client_shell_geometry_error(
+    surface_size: crate::protocol::ClientSurfaceSize,
+    cell_width_px: u32,
+    cell_height_px: u32,
+) -> Option<&'static str> {
+    if surface_size.cols == 0 || surface_size.rows == 0 {
+        return Some("client shell requires a non-empty pane surface");
+    }
+    if surface_size.cols > MAX_CLIENT_SHELL_DIMENSION
+        || surface_size.rows > MAX_CLIENT_SHELL_DIMENSION
+        || u32::from(surface_size.cols) * u32::from(surface_size.rows) > MAX_CLIENT_SHELL_CELLS
+    {
+        return Some("client shell pane surface exceeds the safe geometry limit");
+    }
+    if cell_width_px > MAX_CLIENT_CELL_SIZE_PX || cell_height_px > MAX_CLIENT_CELL_SIZE_PX {
+        return Some("client shell cell pixel size exceeds the safe geometry limit");
+    }
+    None
+}
+
+#[derive(serde::Deserialize)]
+struct EndpointRequestHead {
+    id: String,
+    method: String,
+}
+
+enum DecodedEndpointRequest {
+    Dispatch(Box<crate::api::schema::Request>),
+    Error {
+        request_id: String,
+        code: &'static str,
+        message: String,
+    },
+}
+
+fn write_endpoint_rejection(stream: &mut LocalStream, code: &str, message: impl Into<String>) {
+    let welcome = EndpointServerWelcome::incompatible(code, message);
+    let response = ServerMessage::EndpointControl {
+        kind: ENDPOINT_WELCOME_KIND.into(),
+        data: serde_json::to_string(&welcome).unwrap_or_else(|_| "{}".into()),
+    };
+    let _ = protocol::write_message(stream, &response);
+}
+
+fn decode_endpoint_request(request: &str) -> serde_json::Result<DecodedEndpointRequest> {
+    let head = serde_json::from_str::<EndpointRequestHead>(request)?;
+    if !crate::server::client_commands::supports_client_shell_method_name(&head.method) {
+        return Ok(DecodedEndpointRequest::Error {
+            request_id: head.id,
+            code: "unsupported_method",
+            message: format!("method {:?} is not available on this machine", head.method),
+        });
+    }
+    Ok(
+        match serde_json::from_str::<crate::api::schema::Request>(request) {
+            Ok(request) => DecodedEndpointRequest::Dispatch(Box::new(request)),
+            Err(error) => DecodedEndpointRequest::Error {
+                request_id: head.id,
+                code: "invalid_request",
+                message: format!("invalid endpoint request: {error}"),
+            },
+        },
+    )
+}
 /// Maximum structured input events accepted in one client message.
 const MAX_INPUT_EVENT_BATCH: usize = 4096;
+
+#[cfg(test)]
+fn split_control_frames(data: Vec<u8>) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let mut offset = 0;
+    while offset < data.len() {
+        let length = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        let end = offset + 4 + length;
+        frames.push(data[offset..end].to_vec());
+        offset = end;
+    }
+    frames
+}
 
 /// Channels owned by the server side of a client writer thread.
 #[derive(Clone, Debug)]
@@ -51,115 +140,136 @@ pub(crate) struct ClientWriter {
     pub(crate) render: ClientRenderWriter,
 }
 
-#[cfg(test)]
 impl ClientWriter {
+    /// Drops render-lane work that has not yet been claimed by the writer.
+    pub(crate) fn discard_pending_render(&self) {
+        self.render.queue.discard_pending_render();
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_paused() -> Self {
+        let queue = ClientWriterQueue::new();
+        Self {
+            control: ClientControlWriter::queue(queue.clone()),
+            render: ClientRenderWriter::queue(queue),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_drain(&self) -> Vec<Vec<u8>> {
+        let mut state = self.render.queue.lock_state();
+        let mut frames = Vec::new();
+        while let Some(item) = state.take_control() {
+            match item {
+                ClientWriteItem::Control(data) => frames.extend(split_control_frames(data)),
+                ClientWriteItem::Render(_) => unreachable!(),
+            }
+        }
+        frames.extend(state.ordered.drain(..));
+        frames.extend(state.render.take());
+        state.retained_bytes = 0;
+        frames
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fill_render(&self, data: Vec<u8>) {
+        self.render.try_send(data).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_close(&self) {
+        self.render.queue.close_writer();
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_channel(
         control: std::sync::mpsc::Sender<Vec<u8>>,
         render: std::sync::mpsc::SyncSender<Vec<u8>>,
     ) -> Self {
-        Self {
-            control: ClientControlWriter {
-                target: ClientControlTarget::Channel(control),
-            },
-            render: ClientRenderWriter {
-                target: ClientRenderTarget::Channel(render),
-            },
-        }
+        let queue = ClientWriterQueue::new();
+        let drain = queue.clone();
+        let control_writer = ClientControlWriter::queue(queue.clone());
+        let mut render_writer = ClientRenderWriter::queue(queue);
+        render_writer.test_render = Some(render.clone());
+        let writer = Self {
+            control: control_writer,
+            render: render_writer,
+        };
+        std::thread::spawn(move || {
+            while let Some(item) = drain.recv() {
+                let retained = item.retained_control_bytes();
+                let sent = match item {
+                    ClientWriteItem::Control(data) => split_control_frames(data)
+                        .into_iter()
+                        .all(|frame| control.send(frame).is_ok()),
+                    ClientWriteItem::Render(data) => render.send(data).is_ok(),
+                };
+                if let Some(retained) = retained {
+                    drain.release(retained);
+                }
+                if !sent {
+                    break;
+                }
+            }
+            drain.close_writer();
+        });
+        writer
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct ClientControlWriter {
-    target: ClientControlTarget,
-}
-
-#[derive(Debug)]
-enum ClientControlTarget {
-    Queue(Arc<ClientWriterQueue>),
+    queue: Arc<ClientWriterQueue>,
     #[cfg(test)]
-    Channel(std::sync::mpsc::Sender<Vec<u8>>),
+    test_render: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct ClientRenderWriter {
-    target: ClientRenderTarget,
-}
-
-#[derive(Debug)]
-enum ClientRenderTarget {
-    Queue(Arc<ClientWriterQueue>),
+    queue: Arc<ClientWriterQueue>,
     #[cfg(test)]
-    Channel(std::sync::mpsc::SyncSender<Vec<u8>>),
+    test_render: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
 }
 
-impl Clone for ClientControlWriter {
-    fn clone(&self) -> Self {
-        match &self.target {
-            ClientControlTarget::Queue(queue) => {
-                queue.add_sender();
+macro_rules! writer_handle {
+    ($type:ty) => {
+        impl Clone for $type {
+            fn clone(&self) -> Self {
+                self.queue.add_sender();
                 Self {
-                    target: ClientControlTarget::Queue(queue.clone()),
+                    queue: self.queue.clone(),
+                    #[cfg(test)]
+                    test_render: self.test_render.clone(),
                 }
             }
-            #[cfg(test)]
-            ClientControlTarget::Channel(sender) => Self {
-                target: ClientControlTarget::Channel(sender.clone()),
-            },
         }
-    }
-}
-
-impl Drop for ClientControlWriter {
-    fn drop(&mut self) {
-        match &self.target {
-            ClientControlTarget::Queue(queue) => queue.remove_sender(),
-            #[cfg(test)]
-            ClientControlTarget::Channel(_) => {}
+        impl Drop for $type {
+            fn drop(&mut self) {
+                self.queue.remove_sender();
+            }
         }
-    }
+    };
 }
+writer_handle!(ClientControlWriter);
+writer_handle!(ClientRenderWriter);
 
 impl ClientControlWriter {
     fn queue(queue: Arc<ClientWriterQueue>) -> Self {
         queue.add_sender();
         Self {
-            target: ClientControlTarget::Queue(queue),
+            queue,
+            #[cfg(test)]
+            test_render: None,
         }
     }
 
     pub(crate) fn send(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
-        match &self.target {
-            ClientControlTarget::Queue(queue) => queue.send_control(data),
-            #[cfg(test)]
-            ClientControlTarget::Channel(sender) => sender.send(data),
-        }
+        self.queue.send_control(data)
     }
-}
 
-impl Clone for ClientRenderWriter {
-    fn clone(&self) -> Self {
-        match &self.target {
-            ClientRenderTarget::Queue(queue) => {
-                queue.add_sender();
-                Self {
-                    target: ClientRenderTarget::Queue(queue.clone()),
-                }
-            }
-            #[cfg(test)]
-            ClientRenderTarget::Channel(sender) => Self {
-                target: ClientRenderTarget::Channel(sender.clone()),
-            },
-        }
-    }
-}
-
-impl Drop for ClientRenderWriter {
-    fn drop(&mut self) {
-        match &self.target {
-            ClientRenderTarget::Queue(queue) => queue.remove_sender(),
-            #[cfg(test)]
-            ClientRenderTarget::Channel(_) => {}
-        }
+    /// One revision's optional view projection, completion map, and snapshot in wire order.
+    pub(crate) fn send_state(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+        self.queue.send_state(data)
     }
 }
 
@@ -167,16 +277,22 @@ impl ClientRenderWriter {
     fn queue(queue: Arc<ClientWriterQueue>) -> Self {
         queue.add_sender();
         Self {
-            target: ClientRenderTarget::Queue(queue),
+            queue,
+            #[cfg(test)]
+            test_render: None,
         }
     }
 
     pub(crate) fn try_send(&self, data: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
-        match &self.target {
-            ClientRenderTarget::Queue(queue) => queue.try_send_render(data),
-            #[cfg(test)]
-            ClientRenderTarget::Channel(sender) => sender.try_send(data),
+        #[cfg(test)]
+        if let Some(sender) = &self.test_render {
+            return sender.try_send(data);
         }
+        self.queue.try_send_render(data)
+    }
+
+    pub(crate) fn send_ordered(&self, data: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
+        self.queue.send_ordered(data)
     }
 }
 
@@ -184,14 +300,34 @@ impl ClientRenderWriter {
 struct ClientWriterQueue {
     state: Mutex<ClientWriterQueueState>,
     ready: Condvar,
+    max_bytes: usize,
+    client_id: u64,
+    disconnect_stream: Option<LocalStream>,
 }
 
 #[derive(Debug, Default)]
 struct ClientWriterQueueState {
     control: VecDeque<Vec<u8>>,
+    pending_state: Option<Vec<u8>>,
+    controls_before_state: usize,
+    ordered: VecDeque<Vec<u8>>,
     render: Option<Vec<u8>>,
+    retained_bytes: usize,
     senders: usize,
     writer_alive: bool,
+}
+
+impl ClientWriterQueueState {
+    fn take_control(&mut self) -> Option<ClientWriteItem> {
+        if self.controls_before_state == 0 {
+            if let Some(frames) = self.pending_state.take() {
+                return Some(ClientWriteItem::Control(frames));
+            }
+        }
+        let data = self.control.pop_front()?;
+        self.controls_before_state = self.controls_before_state.saturating_sub(1);
+        Some(ClientWriteItem::Control(data))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -200,14 +336,40 @@ enum ClientWriteItem {
     Render(Vec<u8>),
 }
 
+fn frame_retained_bytes(data: &Vec<u8>) -> usize {
+    data.capacity()
+        .saturating_add(std::mem::size_of::<Vec<u8>>())
+}
+
+impl ClientWriteItem {
+    fn retained_control_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Control(data) => Some(frame_retained_bytes(data)),
+            Self::Render(_) => None,
+        }
+    }
+}
+
 impl ClientWriterQueue {
+    #[cfg(test)]
     fn new() -> Arc<Self> {
+        Self::with_limit(0, MAX_CLIENT_CONTROL_BYTES, None)
+    }
+
+    fn with_limit(
+        client_id: u64,
+        max_bytes: usize,
+        disconnect_stream: Option<LocalStream>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ClientWriterQueueState {
                 writer_alive: true,
                 ..ClientWriterQueueState::default()
             }),
             ready: Condvar::new(),
+            max_bytes,
+            client_id,
+            disconnect_stream,
         })
     }
 
@@ -222,13 +384,47 @@ impl ClientWriterQueue {
         self.ready.notify_one();
     }
 
+    fn reserve(&self, state: &mut ClientWriterQueueState, added: usize, removed: usize) -> bool {
+        let retained = state.retained_bytes.saturating_sub(removed);
+        if added > self.max_bytes.saturating_sub(retained) {
+            return false;
+        }
+        state.retained_bytes = retained + added;
+        true
+    }
+
     fn send_control(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
         let mut state = self.lock_state();
         if !state.writer_alive {
             return Err(SendError(data));
         }
+        if !self.reserve(&mut state, frame_retained_bytes(&data), 0) {
+            drop(state);
+            self.disconnect_overflow();
+            return Err(SendError(data));
+        }
         state.control.push_back(data);
         self.ready.notify_one();
+        Ok(())
+    }
+
+    fn send_state(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+        let mut state = self.lock_state();
+        if !state.writer_alive {
+            return Err(SendError(data));
+        }
+        let replaced = state.pending_state.as_ref().map_or(0, frame_retained_bytes);
+        if !self.reserve(&mut state, frame_retained_bytes(&data), replaced) {
+            drop(state);
+            self.disconnect_overflow();
+            return Err(SendError(data));
+        }
+        let previous = state.pending_state.replace(data);
+        // The newest revision follows every reliable control published before it.
+        state.controls_before_state = state.control.len();
+        self.ready.notify_one();
+        drop(state);
+        drop(previous);
         Ok(())
     }
 
@@ -245,14 +441,43 @@ impl ClientWriterQueue {
         Ok(())
     }
 
+    fn discard_pending_render(&self) {
+        let mut state = self.lock_state();
+        state.render = None;
+        state.ordered.clear();
+        self.ready.notify_all();
+    }
+
+    fn send_ordered(&self, data: Vec<u8>) -> Result<(), TrySendError<Vec<u8>>> {
+        let mut state = self.lock_state();
+        if !state.writer_alive {
+            return Err(TrySendError::Disconnected(data));
+        }
+        if !state.ordered.is_empty() {
+            return Err(TrySendError::Full(data));
+        }
+        if let Some(older) = state.render.take() {
+            state.ordered.push_back(older);
+        }
+        state.ordered.push_back(data);
+        self.ready.notify_one();
+        Ok(())
+    }
+
     fn recv(&self) -> Option<ClientWriteItem> {
         let mut state = self.lock_state();
         loop {
-            if let Some(data) = state.control.pop_front() {
-                return Some(ClientWriteItem::Control(data));
+            if !state.writer_alive {
+                return None;
+            }
+            if let Some(item) = state.take_control() {
+                return Some(item);
+            }
+            if let Some(data) = state.ordered.pop_front() {
+                self.ready.notify_one();
+                return Some(ClientWriteItem::Render(data));
             }
             if let Some(data) = state.render.take() {
-                self.ready.notify_one();
                 return Some(ClientWriteItem::Render(data));
             }
             if state.senders == 0 {
@@ -265,9 +490,34 @@ impl ClientWriterQueue {
         }
     }
 
+    fn release(&self, bytes: usize) {
+        let mut state = self.lock_state();
+        state.retained_bytes = state.retained_bytes.saturating_sub(bytes);
+    }
+
+    fn disconnect_overflow(&self) {
+        warn!(
+            client_id = self.client_id,
+            limit = self.max_bytes,
+            "client exceeded outbound control queue byte limit"
+        );
+        self.close_writer();
+        if let Some(stream) = &self.disconnect_stream {
+            if let Err(err) = crate::platform::shutdown_client_stream(stream) {
+                debug!(err = %err, "failed to shut down overflowing client");
+            }
+        }
+    }
+
     fn close_writer(&self) {
         let mut state = self.lock_state();
         state.writer_alive = false;
+        state.control.clear();
+        state.pending_state = None;
+        state.controls_before_state = 0;
+        state.render = None;
+        state.ordered.clear();
+        state.retained_bytes = 0;
         self.ready.notify_all();
     }
 
@@ -288,17 +538,39 @@ pub(crate) enum ServerEvent {
         rows: u16,
         cell_width_px: u32,
         cell_height_px: u32,
-        render_encoding: RenderEncoding,
-        keybindings: Option<Box<crate::config::LiveKeybindConfig>>,
-        direct_attach_requested: bool,
+        pixel_mouse: bool,
+        writer: ClientWriter,
+    },
+    /// A client-owned shell completed its dedicated handshake.
+    ClientShellConnected {
+        client_id: u64,
+        surface_cols: u16,
+        surface_rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+        pixel_mouse: bool,
+        direct_graphics: bool,
+        endpoint_keybindings: bool,
+        mouse_capture: bool,
+        surface_active: bool,
+        surface_reuse: bool,
+        surface_delta: bool,
+        surface_scroll: bool,
         writer: ClientWriter,
     },
     /// A client sent an input message.
     ClientInput { client_id: u64, data: Vec<u8> },
-    /// A client sent structured input events.
-    ClientInputEvents {
+    /// A client reported the one armed Kitty regular-file response.
+    GraphicsTransmissionResult {
         client_id: u64,
-        events: Vec<crate::protocol::ClientInputEvent>,
+        transfer_id: u64,
+        image_id: u32,
+        success: bool,
+    },
+    GraphicsTransmissionStarted {
+        client_id: u64,
+        transfer_id: u64,
+        image_id: u32,
     },
     /// A fully decoded interactive paste exceeded the text-input limit.
     ClientPasteRejected {
@@ -309,6 +581,7 @@ pub(crate) enum ServerEvent {
     /// A client sent local clipboard image bytes to paste into a remote pane.
     ClientClipboardImage {
         client_id: u64,
+        target: crate::protocol::ClientClipboardImageTarget,
         extension: String,
         data: Vec<u8>,
     },
@@ -336,6 +609,15 @@ pub(crate) enum ServerEvent {
         row: Option<u16>,
         modifiers: u8,
     },
+    /// A direct terminal attach client delivered one structured mouse event.
+    ClientAttachMouse {
+        client_id: u64,
+        kind: crate::protocol::ClientMouseKind,
+        position: crate::protocol::ClientMousePosition,
+        geometry: Option<crate::protocol::ClientMouseGeometry>,
+        modifiers: u8,
+        lines: u16,
+    },
     /// A client sent a resize message.
     ClientResize {
         client_id: u64,
@@ -343,6 +625,61 @@ pub(crate) enum ServerEvent {
         rows: u16,
         cell_width_px: u32,
         cell_height_px: u32,
+        pixel_mouse: bool,
+    },
+    /// A client-owned shell recomputed its pane viewport.
+    ClientShellResize {
+        client_id: u64,
+        surface_cols: u16,
+        surface_rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+        pixel_mouse: bool,
+    },
+    /// A client-owned shell delivered semantic input to one stable pane target.
+    ClientShellPaneInput {
+        client_id: u64,
+        pane_id: String,
+        events: Vec<ClientPaneInputEvent>,
+    },
+    /// A client-owned shell delivered semantic input to its active popup terminal.
+    ClientShellPopupInput {
+        client_id: u64,
+        terminal_id: String,
+        events: Vec<ClientPaneInputEvent>,
+    },
+    /// A client-owned shell published one host terminal theme observation.
+    ClientShellHostTheme {
+        client_id: u64,
+        update: crate::protocol::ClientHostThemeUpdate,
+    },
+    /// A client-owned shell reported whether its outer terminal has focus.
+    ClientShellFocus { client_id: u64, focused: bool },
+    /// A client-owned shell updated its local mouse-capture preference.
+    ClientShellMouseCapture { client_id: u64, enabled: bool },
+    /// The committed shell asks the server to replay presentation effects before input resumes.
+    ClientShellPresentationSync { client_id: u64, token: String },
+    /// A client-owned shell invoked one endpoint operation through this connection.
+    ClientShellEndpointRequest {
+        client_id: u64,
+        boot_id: String,
+        request: Box<crate::api::schema::Request>,
+    },
+    /// A well-framed endpoint request could not be dispatched by this server.
+    ClientShellEndpointRequestError {
+        client_id: u64,
+        boot_id: String,
+        request_id: String,
+        code: &'static str,
+        message: String,
+    },
+    /// One chunk of a deferred endpoint operation's final response is ready.
+    ClientShellEndpointResponseChunkReady {
+        client_id: u64,
+        boot_id: String,
+        request_id: String,
+        final_chunk: bool,
+        data: Vec<u8>,
     },
     /// A client detached gracefully.
     ClientDetach { client_id: u64 },
@@ -361,23 +698,6 @@ pub(crate) fn clamp_terminal_size(cols: u16, rows: u16) -> (u16, u16) {
     (clamped_cols, clamped_rows)
 }
 
-fn parse_client_keybindings(
-    keybindings: ClientKeybindings,
-) -> Result<Option<Box<crate::config::LiveKeybindConfig>>, String> {
-    match keybindings {
-        ClientKeybindings::Server => Ok(None),
-        ClientKeybindings::Local { keys_toml } => {
-            let mut config = toml::from_str::<crate::config::Config>(&keys_toml)
-                .map_err(|err| format!("invalid client keybindings: {err}"))?;
-            config.keys.command.clear();
-            Ok(Some(Box::new(crate::config::LiveKeybindConfig {
-                prefix: config.prefix_key(),
-                keybinds: config.keybinds(),
-            })))
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputEventLimit {
     WithinLimits,
@@ -386,20 +706,28 @@ enum InputEventLimit {
     InputPayloadTooLarge { size: usize },
 }
 
-fn input_event_limit(events: &[ClientInputEvent]) -> InputEventLimit {
+fn pane_input_event_limit(events: &[ClientPaneInputEvent]) -> InputEventLimit {
     let mut expanded_events = 0usize;
     let mut paste_bytes = 0usize;
     let mut input_bytes = 0usize;
     for event in events {
         expanded_events = expanded_events.saturating_add(match event {
-            ClientInputEvent::Key { repeat_count, .. } => usize::from((*repeat_count).max(1)),
-            _ => 1,
+            ClientPaneInputEvent::Key { repeat_count, .. } => usize::from((*repeat_count).max(1)),
+            ClientPaneInputEvent::Mouse {
+                kind:
+                    crate::protocol::ClientMouseKind::ScrollUp
+                    | crate::protocol::ClientMouseKind::ScrollDown,
+                lines,
+                ..
+            } => usize::from((*lines).max(1)),
+            ClientPaneInputEvent::TextCommit(_)
+            | ClientPaneInputEvent::Mouse { .. }
+            | ClientPaneInputEvent::Paste(_) => 1,
         });
         match event {
-            ClientInputEvent::Key {
+            ClientPaneInputEvent::Key {
                 repeat_count,
                 generated_text,
-                source,
                 ..
             } => {
                 if let Some(text) = generated_text {
@@ -408,22 +736,25 @@ fn input_event_limit(events: &[ClientInputEvent]) -> InputEventLimit {
                             .saturating_mul(usize::from((*repeat_count).max(1))),
                     );
                 }
-                if let crate::protocol::ClientKeySource::Vt { bytes } = source {
-                    input_bytes = input_bytes.saturating_add(bytes.len());
-                }
             }
-            ClientInputEvent::TextCommit(text) => {
+            ClientPaneInputEvent::TextCommit(text) => {
                 input_bytes = input_bytes.saturating_add(text.len());
             }
-            ClientInputEvent::Paste { text } => {
+            ClientPaneInputEvent::Mouse { .. } => {}
+            ClientPaneInputEvent::Paste(text) => {
                 paste_bytes = paste_bytes.saturating_add(text.len());
             }
-            ClientInputEvent::Mouse { .. }
-            | ClientInputEvent::FocusGained
-            | ClientInputEvent::FocusLost => {}
         }
     }
 
+    classify_input_event_size(expanded_events, paste_bytes, input_bytes)
+}
+
+fn classify_input_event_size(
+    expanded_events: usize,
+    paste_bytes: usize,
+    input_bytes: usize,
+) -> InputEventLimit {
     if expanded_events > MAX_INPUT_EVENT_BATCH {
         return InputEventLimit::TooManyEvents;
     }
@@ -471,14 +802,18 @@ fn set_client_recv_timeout(
 
 /// Handles the client handshake on a blocking thread.
 ///
-/// Reads the `Hello` message, validates the version, sends `Welcome`,
-/// and then enters a read loop forwarding messages to the server event channel.
+/// Reads the `TerminalHello` or `ClientShellHello` message, validates the version,
+/// sends `Welcome`, and then enters a read loop forwarding messages to the server event channel.
 pub(crate) fn handle_client_handshake(
     mut stream: LocalStream,
     client_id: u64,
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
 ) -> io::Result<()> {
+    if should_quit.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
     // Reset to blocking mode — the accept loop sets nonblocking but
     // the handshake thread needs blocking I/O for read_message/write_message.
     stream.set_nonblocking(false)?;
@@ -490,7 +825,7 @@ pub(crate) fn handle_client_handshake(
         client_id,
     )?;
 
-    // Read the Hello message.
+    // Read the handshake message.
     let hello: ClientMessage = match protocol::read_message(&mut stream, MAX_FRAME_SIZE) {
         Ok(msg) => msg,
         Err(protocol::FramingError::UnexpectedEof) => {
@@ -512,78 +847,140 @@ pub(crate) fn handle_client_handshake(
         client_rows,
         cell_width_px,
         cell_height_px,
-        render_encoding,
-        keybindings,
-        direct_attach_requested,
+        terminal_pixel_mouse,
+        shell_options,
     ) = match hello {
-        ClientMessage::Hello {
+        ClientMessage::TerminalHello {
             version,
             cols,
             rows,
             cell_width_px,
             cell_height_px,
-            requested_encoding,
-            keybindings,
-            launch_mode,
+            pixel_mouse,
         } => {
-            // Version check.
-            match protocol::check_client_version(version) {
-                protocol::VersionCheck::Compatible => {}
-                protocol::VersionCheck::Incompatible(reason) => {
-                    // Send rejection Welcome.
-                    let welcome = ServerMessage::Welcome {
-                        version: PROTOCOL_VERSION,
-                        encoding: RenderEncoding::SemanticFrame,
-                        error: Some(reason),
-                    };
-                    let _ = protocol::write_message(&mut stream, &welcome);
-                    return Ok(());
-                }
+            if let protocol::VersionCheck::Incompatible(reason) =
+                protocol::check_client_version(version)
+            {
+                let welcome = ServerMessage::Welcome {
+                    version: PROTOCOL_VERSION,
+                    encoding: RenderEncoding::TerminalAnsi,
+                    error: Some(reason),
+                };
+                let _ = protocol::write_message(&mut stream, &welcome);
+                return Ok(());
             }
-
-            let keybindings = match parse_client_keybindings(keybindings) {
-                Ok(keybindings) => keybindings,
+            let (cols, rows) = clamp_terminal_size(cols, rows);
+            (cols, rows, cell_width_px, cell_height_px, pixel_mouse, None)
+        }
+        ClientMessage::EndpointControl { kind, data } if kind == ENDPOINT_HELLO_KIND => {
+            let hello: EndpointClientHello = match serde_json::from_str(&data) {
+                Ok(hello) => hello,
                 Err(error) => {
-                    let welcome = ServerMessage::Welcome {
-                        version: PROTOCOL_VERSION,
-                        encoding: RenderEncoding::SemanticFrame,
-                        error: Some(error),
-                    };
-                    let _ = protocol::write_message(&mut stream, &welcome);
+                    write_endpoint_rejection(
+                        &mut stream,
+                        "invalid_hello",
+                        format!("invalid endpoint hello: {error}"),
+                    );
                     return Ok(());
                 }
             };
-
-            // Clamp size.
-            let (clamped_cols, clamped_rows) = clamp_terminal_size(cols, rows);
+            let incompatibility = if hello.generation != ENDPOINT_PROTOCOL_GENERATION {
+                Some((
+                    "unsupported_generation",
+                    format!(
+                        "endpoint generation {} is unsupported; this server supports generation {ENDPOINT_PROTOCOL_GENERATION}",
+                        hello.generation
+                    ),
+                ))
+            } else if !hello.supports_required_codecs() {
+                Some((
+                    "no_common_core",
+                    "client and server have no compatible endpoint core codecs".to_owned(),
+                ))
+            } else {
+                client_shell_geometry_error(
+                    hello.surface_size,
+                    hello.cell_width_px,
+                    hello.cell_height_px,
+                )
+                .map(|reason| ("invalid_surface", reason.to_owned()))
+            };
+            if let Some((code, reason)) = incompatibility {
+                write_endpoint_rejection(&mut stream, code, reason);
+                return Ok(());
+            }
             (
-                clamped_cols,
-                clamped_rows,
-                cell_width_px,
-                cell_height_px,
-                requested_encoding,
-                keybindings,
-                launch_mode == ClientLaunchMode::TerminalAttach,
+                hello.surface_size.cols,
+                hello.surface_size.rows,
+                hello.cell_width_px,
+                hello.cell_height_px,
+                false,
+                Some((
+                    hello.pixel_mouse,
+                    hello.direct_graphics,
+                    hello.endpoint_keybindings,
+                    hello.mouse_capture,
+                    hello.surface_active,
+                    hello.surface_reuse,
+                    hello.surface_delta,
+                    hello.surface_scroll,
+                )),
             )
         }
-        _ => {
-            // First message must be Hello.
-            debug!(client_id, "first message was not Hello, closing");
+        ClientMessage::ClientShellHello { .. } => {
             let welcome = ServerMessage::Welcome {
                 version: PROTOCOL_VERSION,
                 encoding: RenderEncoding::SemanticFrame,
-                error: Some("expected Hello as first message".to_owned()),
+                error: Some(
+                    "this client predates the stable endpoint protocol; upgrade the Herdr client"
+                        .to_owned(),
+                ),
+            };
+            let _ = protocol::write_message(&mut stream, &welcome);
+            return Ok(());
+        }
+        _ => {
+            debug!(client_id, "first message was not a handshake, closing");
+            let welcome = ServerMessage::Welcome {
+                version: PROTOCOL_VERSION,
+                encoding: RenderEncoding::SemanticFrame,
+                error: Some(
+                    "expected TerminalHello or ClientShellHello as first message".to_owned(),
+                ),
             };
             let _ = protocol::write_message(&mut stream, &welcome);
             return Ok(());
         }
     };
 
-    // Send Welcome.
-    let welcome = ServerMessage::Welcome {
-        version: PROTOCOL_VERSION,
-        encoding: render_encoding,
-        error: None,
+    if should_quit.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    // Send the negotiated welcome. Endpoint compatibility is independent from
+    // the same-install protocol used by direct terminal clients.
+    let render_encoding = if shell_options.is_some() {
+        RenderEncoding::SemanticFrame
+    } else {
+        RenderEncoding::TerminalAnsi
+    };
+    let welcome = if shell_options.is_some() {
+        let welcome = EndpointServerWelcome::compatible(
+            crate::server::client_commands::supported_client_shell_method_names()
+                .iter()
+                .map(|method| (*method).to_owned())
+                .collect(),
+        );
+        ServerMessage::EndpointControl {
+            kind: ENDPOINT_WELCOME_KIND.into(),
+            data: serde_json::to_string(&welcome).map_err(io::Error::other)?,
+        }
+    } else {
+        ServerMessage::Welcome {
+            version: PROTOCOL_VERSION,
+            encoding: render_encoding,
+            error: None,
+        }
     };
     protocol::write_message(&mut stream, &welcome).map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -595,7 +992,11 @@ pub(crate) fn handle_client_handshake(
     )?;
 
     // Create separate channels for reliable control messages and droppable renders.
-    let writer_queue = ClientWriterQueue::new();
+    let writer_queue = ClientWriterQueue::with_limit(
+        client_id,
+        MAX_CLIENT_CONTROL_BYTES,
+        Some(stream.try_clone()?),
+    );
     let writer = ClientWriter {
         control: ClientControlWriter::queue(writer_queue.clone()),
         render: ClientRenderWriter::queue(writer_queue.clone()),
@@ -604,25 +1005,87 @@ pub(crate) fn handle_client_handshake(
     // Spawn a writer thread that forwards messages from the channels to the stream.
     let write_stream = stream.try_clone()?;
     let writer_event_tx = server_event_tx.clone();
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn_named("herdr-client-writer", move || {
         client_writer_loop(write_stream, client_id, writer_queue, writer_event_tx);
-    });
+    })?;
+
+    if should_quit.load(Ordering::Acquire) {
+        send_shutdown_to_unregistered_client(&writer);
+        return Ok(());
+    }
 
     // Notify the main loop about the new client.
-    let _ = server_event_tx.blocking_send(ServerEvent::ClientConnected {
-        client_id,
-        cols: client_cols,
-        rows: client_rows,
-        cell_width_px,
-        cell_height_px,
-        render_encoding,
-        keybindings,
-        direct_attach_requested,
-        writer,
-    });
+    let endpoint_control_writer = shell_options.as_ref().map(|_| writer.control.clone());
+    let connected = if let Some((
+        pixel_mouse,
+        direct_graphics,
+        endpoint_keybindings,
+        mouse_capture,
+        surface_active,
+        surface_reuse,
+        surface_delta,
+        surface_scroll,
+    )) = shell_options
+    {
+        ServerEvent::ClientShellConnected {
+            client_id,
+            surface_cols: client_cols,
+            surface_rows: client_rows,
+            cell_width_px,
+            cell_height_px,
+            pixel_mouse,
+            direct_graphics,
+            endpoint_keybindings,
+            mouse_capture,
+            surface_active,
+            surface_reuse,
+            surface_delta,
+            surface_scroll,
+            writer,
+        }
+    } else {
+        ServerEvent::ClientConnected {
+            client_id,
+            cols: client_cols,
+            rows: client_rows,
+            cell_width_px,
+            cell_height_px,
+            pixel_mouse: terminal_pixel_mouse,
+            writer,
+        }
+    };
+    if let Err(err) = server_event_tx.blocking_send(connected) {
+        match err.0 {
+            ServerEvent::ClientConnected { writer, .. }
+            | ServerEvent::ClientShellConnected { writer, .. } => {
+                send_shutdown_to_unregistered_client(&writer);
+            }
+            _ => {}
+        }
+    }
 
     // Enter read loop — read client messages and forward to main loop.
-    client_read_loop(stream, client_id, server_event_tx, should_quit)
+    client_read_loop_with_endpoint_controls(
+        stream,
+        client_id,
+        server_event_tx,
+        should_quit,
+        endpoint_control_writer.as_ref(),
+    )
+}
+
+fn send_shutdown_to_unregistered_client(writer: &ClientWriter) {
+    let mut framed = Vec::new();
+    if protocol::write_message(
+        &mut framed,
+        &ServerMessage::ServerShutdown {
+            reason: Some("server is shutting down".to_owned()),
+        },
+    )
+    .is_ok()
+    {
+        let _ = writer.control.send(framed);
+    }
 }
 
 /// The client writer loop — prioritizes control messages over render frames.
@@ -633,19 +1096,21 @@ fn client_writer_loop(
     server_event_tx: mpsc::Sender<ServerEvent>,
 ) {
     while let Some(item) = writer_queue.recv() {
-        match item {
-            ClientWriteItem::Control(data) => {
-                if !write_framed_bytes(&mut stream, &data) {
-                    break;
-                }
-            }
+        let retained = item.retained_control_bytes();
+        let written = match item {
+            ClientWriteItem::Control(data) => write_framed_bytes(&mut stream, &data),
             ClientWriteItem::Render(data) => {
                 let _ =
                     server_event_tx.blocking_send(ServerEvent::ClientWriterDrained { client_id });
-                if !write_framed_bytes(&mut stream, &data) {
-                    break;
-                }
+                write_framed_bytes(&mut stream, &data)
             }
+        };
+        if let Some(retained) = retained {
+            writer_queue.release(retained);
+        }
+        if !written {
+            let _ = server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
+            break;
         }
     }
     writer_queue.close_writer();
@@ -653,7 +1118,11 @@ fn client_writer_loop(
 }
 
 fn write_framed_bytes(stream: &mut LocalStream, data: &[u8]) -> bool {
-    if let Err(err) = stream.write_all(data) {
+    #[cfg(unix)]
+    let result = crate::platform::write_client_stream(stream, data);
+    #[cfg(windows)]
+    let result = stream.write_all(data);
+    if let Err(err) = result {
         debug!(err = %err, "client write failed, closing writer");
         return false;
     }
@@ -665,15 +1134,32 @@ fn write_framed_bytes(stream: &mut LocalStream, data: &[u8]) -> bool {
 }
 
 /// The client read loop — reads messages from the client and forwards to the server event channel.
+#[cfg(test)]
 fn client_read_loop(
-    mut stream: LocalStream,
+    stream: LocalStream,
     client_id: u64,
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
 ) -> io::Result<()> {
+    client_read_loop_with_endpoint_controls(stream, client_id, server_event_tx, should_quit, None)
+}
+
+fn client_read_loop_with_endpoint_controls(
+    mut stream: LocalStream,
+    client_id: u64,
+    server_event_tx: &mpsc::Sender<ServerEvent>,
+    should_quit: &Arc<AtomicBool>,
+    endpoint_control_writer: Option<&ClientControlWriter>,
+) -> io::Result<()> {
     while !should_quit.load(Ordering::Acquire) {
-        let msg: ClientMessage = match protocol::read_message(&mut stream, MAX_GRAPHICS_FRAME_SIZE)
-        {
+        #[cfg(unix)]
+        let message = protocol::read_message(
+            &mut crate::platform::ClientStreamReader(&mut stream),
+            MAX_GRAPHICS_FRAME_SIZE,
+        );
+        #[cfg(windows)]
+        let message = protocol::read_message(&mut stream, MAX_GRAPHICS_FRAME_SIZE);
+        let msg: ClientMessage = match message {
             Ok(msg) => msg,
             Err(protocol::FramingError::UnexpectedEof) => {
                 // Client disconnected.
@@ -728,46 +1214,21 @@ fn client_read_loop(
                     ServerEvent::ClientInput { client_id, data }
                 }
             }
-            ClientMessage::InputEvents { events } => match input_event_limit(&events) {
-                InputEventLimit::WithinLimits => {
-                    ServerEvent::ClientInputEvents { client_id, events }
-                }
-                InputEventLimit::TooManyEvents => {
-                    warn!(
-                        client_id,
-                        count = events.len(),
-                        "oversized input event batch from client, closing"
-                    );
-                    let _ = server_event_tx
-                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
-                    break;
-                }
-                InputEventLimit::PasteTooLarge { size } => {
-                    warn!(
-                        client_id,
-                        size,
-                        max = MAX_INPUT_PAYLOAD,
-                        "oversized structured paste from client, rejecting"
-                    );
-                    ServerEvent::ClientPasteRejected {
-                        client_id,
-                        size,
-                        max: MAX_INPUT_PAYLOAD,
+            ClientMessage::ObserveTerminal { target } => {
+                #[cfg(unix)]
+                {
+                    // macOS Unix sockets can block even with per-send MSG_DONTWAIT.
+                    // ClientStreamReader preserves blocking reads on the shared socket.
+                    let configured = stream
+                        .set_send_timeout(Some(OBSERVER_WRITE_TIMEOUT))
+                        .and_then(|()| stream.set_nonblocking(true));
+                    if let Err(err) = configured {
+                        let _ = crate::platform::shutdown_client_stream(&stream);
+                        let _ = server_event_tx
+                            .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                        return Err(err);
                     }
                 }
-                InputEventLimit::InputPayloadTooLarge { size } => {
-                    warn!(
-                        client_id,
-                        size,
-                        max = MAX_INPUT_PAYLOAD,
-                        "oversized structured input payload from client, closing"
-                    );
-                    let _ = server_event_tx
-                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
-                    break;
-                }
-            },
-            ClientMessage::ObserveTerminal { target } => {
                 ServerEvent::ClientObserveTerminal { client_id, target }
             }
             ClientMessage::ControlTerminal { target, takeover } => {
@@ -777,7 +1238,29 @@ fn client_read_loop(
                     takeover,
                 }
             }
-            ClientMessage::ClipboardImage { extension, data } => {
+            ClientMessage::GraphicsTransmissionResult {
+                transfer_id,
+                image_id,
+                success,
+            } => ServerEvent::GraphicsTransmissionResult {
+                client_id,
+                transfer_id,
+                image_id,
+                success,
+            },
+            ClientMessage::GraphicsTransmissionStarted {
+                transfer_id,
+                image_id,
+            } => ServerEvent::GraphicsTransmissionStarted {
+                client_id,
+                transfer_id,
+                image_id,
+            },
+            ClientMessage::ClipboardImage {
+                target,
+                extension,
+                data,
+            } => {
                 if data.len() > MAX_CLIPBOARD_IMAGE_PAYLOAD {
                     warn!(
                         client_id,
@@ -790,6 +1273,7 @@ fn client_read_loop(
                 } else {
                     ServerEvent::ClientClipboardImage {
                         client_id,
+                        target,
                         extension,
                         data,
                     }
@@ -800,6 +1284,7 @@ fn client_read_loop(
                 rows,
                 cell_width_px,
                 cell_height_px,
+                pixel_mouse,
             } => {
                 let (clamped_cols, clamped_rows) = clamp_terminal_size(cols, rows);
                 ServerEvent::ClientResize {
@@ -808,9 +1293,225 @@ fn client_read_loop(
                     rows: clamped_rows,
                     cell_width_px,
                     cell_height_px,
+                    pixel_mouse,
                 }
             }
-            ClientMessage::Detach => ServerEvent::ClientDetach { client_id },
+            ClientMessage::ClientShellResize {
+                cell_width_px,
+                cell_height_px,
+                surface_size,
+                pixel_mouse,
+            } => {
+                if let Some(reason) =
+                    client_shell_geometry_error(surface_size, cell_width_px, cell_height_px)
+                {
+                    warn!(client_id, %reason, "invalid client shell resize, closing");
+                    let _ = server_event_tx
+                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                    break;
+                }
+                ServerEvent::ClientShellResize {
+                    client_id,
+                    surface_cols: surface_size.cols,
+                    surface_rows: surface_size.rows,
+                    cell_width_px,
+                    cell_height_px,
+                    pixel_mouse,
+                }
+            }
+            ClientMessage::ClientShellHostTheme { update } => {
+                if matches!(
+                    &update,
+                    crate::protocol::ClientHostThemeUpdate::PaletteColors(colors)
+                        if colors.len() > 256
+                ) {
+                    warn!(client_id, "invalid client shell host theme update, closing");
+                    let _ = server_event_tx
+                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                    break;
+                }
+                ServerEvent::ClientShellHostTheme { client_id, update }
+            }
+            ClientMessage::ClientShellFocus { focused } => {
+                ServerEvent::ClientShellFocus { client_id, focused }
+            }
+            ClientMessage::ClientShellMouseCapture { enabled } => {
+                ServerEvent::ClientShellMouseCapture { client_id, enabled }
+            }
+            ClientMessage::ClientShellPaneInput { pane_id, events } => {
+                match pane_input_event_limit(&events) {
+                    InputEventLimit::WithinLimits => ServerEvent::ClientShellPaneInput {
+                        client_id,
+                        pane_id,
+                        events,
+                    },
+                    InputEventLimit::TooManyEvents => {
+                        warn!(
+                            client_id,
+                            count = events.len(),
+                            "oversized targeted pane input batch, closing"
+                        );
+                        let _ = server_event_tx
+                            .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                        break;
+                    }
+                    InputEventLimit::PasteTooLarge { size } => {
+                        warn!(
+                            client_id,
+                            size,
+                            max = MAX_INPUT_PAYLOAD,
+                            "oversized targeted pane paste, rejecting"
+                        );
+                        ServerEvent::ClientPasteRejected {
+                            client_id,
+                            size,
+                            max: MAX_INPUT_PAYLOAD,
+                        }
+                    }
+                    InputEventLimit::InputPayloadTooLarge { size } => {
+                        warn!(
+                            client_id,
+                            size,
+                            max = MAX_INPUT_PAYLOAD,
+                            "oversized targeted pane input, closing"
+                        );
+                        let _ = server_event_tx
+                            .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                        break;
+                    }
+                }
+            }
+            ClientMessage::ClientShellPopupInput {
+                terminal_id,
+                events,
+            } => match pane_input_event_limit(&events) {
+                InputEventLimit::WithinLimits => ServerEvent::ClientShellPopupInput {
+                    client_id,
+                    terminal_id,
+                    events,
+                },
+                InputEventLimit::TooManyEvents => {
+                    warn!(
+                        client_id,
+                        count = events.len(),
+                        "oversized popup input batch, closing"
+                    );
+                    let _ = server_event_tx
+                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                    break;
+                }
+                InputEventLimit::PasteTooLarge { size } => {
+                    warn!(
+                        client_id,
+                        size,
+                        max = MAX_INPUT_PAYLOAD,
+                        "oversized popup paste, rejecting"
+                    );
+                    ServerEvent::ClientPasteRejected {
+                        client_id,
+                        size,
+                        max: MAX_INPUT_PAYLOAD,
+                    }
+                }
+                InputEventLimit::InputPayloadTooLarge { size } => {
+                    warn!(
+                        client_id,
+                        size,
+                        max = MAX_INPUT_PAYLOAD,
+                        "oversized popup input, closing"
+                    );
+                    let _ = server_event_tx
+                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                    break;
+                }
+            },
+            ClientMessage::ClientShellEndpointRequest { boot_id, request } => {
+                if boot_id.len() > crate::server::client_commands::MAX_ENDPOINT_BOOT_ID_BYTES
+                    || request.len() > crate::server::client_commands::MAX_ENDPOINT_COMMAND_BYTES
+                {
+                    warn!(
+                        client_id,
+                        boot_id_size = boot_id.len(),
+                        request_size = request.len(),
+                        "oversized client shell endpoint command, closing"
+                    );
+                    let _ = server_event_tx
+                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                    break;
+                }
+                let decoded = match decode_endpoint_request(&request) {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        warn!(client_id, %error, "invalid endpoint request envelope, closing");
+                        let _ = server_event_tx
+                            .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                        break;
+                    }
+                };
+                let request_id = match &decoded {
+                    DecodedEndpointRequest::Dispatch(request) => request.id.as_str(),
+                    DecodedEndpointRequest::Error { request_id, .. } => request_id,
+                };
+                if request_id.len() > crate::server::client_commands::MAX_ENDPOINT_REQUEST_ID_BYTES
+                {
+                    warn!(
+                        client_id,
+                        "oversized client shell endpoint request id, closing"
+                    );
+                    let _ = server_event_tx
+                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                    break;
+                }
+                match decoded {
+                    DecodedEndpointRequest::Dispatch(request) => {
+                        ServerEvent::ClientShellEndpointRequest {
+                            client_id,
+                            boot_id,
+                            request,
+                        }
+                    }
+                    DecodedEndpointRequest::Error {
+                        request_id,
+                        code,
+                        message,
+                    } => ServerEvent::ClientShellEndpointRequestError {
+                        client_id,
+                        boot_id,
+                        request_id,
+                        code,
+                        message,
+                    },
+                }
+            }
+            ClientMessage::EndpointControl { kind, data }
+                if kind == crate::protocol::endpoint::PRESENTATION_EFFECTS_SYNC_KIND =>
+            {
+                ServerEvent::ClientShellPresentationSync {
+                    client_id,
+                    token: data,
+                }
+            }
+            ClientMessage::EndpointControl { kind, data } => {
+                let Some(response) = crate::server::client_endpoint_control::response(&kind, data)
+                else {
+                    debug!(client_id, %kind, "ignoring unknown endpoint control message");
+                    continue;
+                };
+                let Some(writer) = endpoint_control_writer else {
+                    continue;
+                };
+                let mut framed = Vec::new();
+                if protocol::write_message(&mut framed, &response).is_err()
+                    || writer.send(framed).is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            ClientMessage::Detach => {
+                let _ = server_event_tx.blocking_send(ServerEvent::ClientDetach { client_id });
+                break;
+            }
             ClientMessage::AttachTerminal {
                 terminal_id,
                 takeover,
@@ -835,8 +1536,22 @@ fn client_read_loop(
                 row,
                 modifiers,
             },
-            ClientMessage::Hello { .. } => {
-                // Duplicate Hello — ignore.
+            ClientMessage::AttachMouse {
+                kind,
+                position,
+                geometry,
+                modifiers,
+                lines,
+            } => ServerEvent::ClientAttachMouse {
+                client_id,
+                kind,
+                position,
+                geometry,
+                modifiers,
+                lines,
+            },
+            ClientMessage::TerminalHello { .. } | ClientMessage::ClientShellHello { .. } => {
+                // Duplicate handshake — ignore.
                 continue;
             }
         };
@@ -890,6 +1605,42 @@ mod tests {
         (client, server, TestSocketPath(path))
     }
 
+    fn endpoint_hello(surface_cols: u16, surface_rows: u16) -> ClientMessage {
+        let hello = EndpointClientHello {
+            generation: ENDPOINT_PROTOCOL_GENERATION,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            surface_size: crate::protocol::ClientSurfaceSize {
+                cols: surface_cols,
+                rows: surface_rows,
+            },
+            pixel_mouse: true,
+            direct_graphics: true,
+            endpoint_keybindings: true,
+            mouse_capture: true,
+            surface_active: true,
+            surface_reuse: false,
+            surface_delta: false,
+            surface_scroll: false,
+            snapshot_codecs: vec![crate::protocol::endpoint::SNAPSHOT_CODEC_V1.into()],
+            surface_codecs: vec![crate::protocol::endpoint::SURFACE_CODEC_V1.into()],
+            input_codecs: vec![crate::protocol::endpoint::INPUT_CODEC_V1.into()],
+            blob_codecs: vec![crate::protocol::endpoint::BLOB_CODEC_V1.into()],
+        };
+        ClientMessage::EndpointControl {
+            kind: ENDPOINT_HELLO_KIND.into(),
+            data: serde_json::to_string(&hello).unwrap(),
+        }
+    }
+
+    fn endpoint_welcome(message: ServerMessage) -> EndpointServerWelcome {
+        let ServerMessage::EndpointControl { kind, data } = message else {
+            panic!("expected endpoint welcome");
+        };
+        assert_eq!(kind, ENDPOINT_WELCOME_KIND);
+        serde_json::from_str(&data).unwrap()
+    }
+
     fn recv_server_event(receiver: &mut mpsc::Receiver<ServerEvent>, context: &str) -> ServerEvent {
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         loop {
@@ -931,6 +1682,191 @@ mod tests {
     }
 
     #[test]
+    fn pending_state_replacement_keeps_matching_revision_and_control_order() {
+        let (writer, queue) = test_queue_writer();
+        let state = |revision| vec![b'v', revision, b'c', revision, b's', revision];
+        writer.control.send(b"first".to_vec()).unwrap();
+        writer.control.send_state(state(1)).unwrap();
+        writer.control.send(b"notification".to_vec()).unwrap();
+        writer.control.send_state(state(2)).unwrap();
+        writer.control.send(b"clipboard".to_vec()).unwrap();
+        drop(writer);
+
+        assert_eq!(
+            queue.recv(),
+            Some(ClientWriteItem::Control(b"first".to_vec()))
+        );
+        assert_eq!(
+            queue.recv(),
+            Some(ClientWriteItem::Control(b"notification".to_vec()))
+        );
+        assert_eq!(queue.recv(), Some(ClientWriteItem::Control(state(2))));
+        assert_eq!(
+            queue.recv(),
+            Some(ClientWriteItem::Control(b"clipboard".to_vec()))
+        );
+        assert_eq!(queue.recv(), None);
+    }
+
+    #[test]
+    fn state_coalescing_releases_replaced_bytes_and_preserves_claimed_revision() {
+        let queue = ClientWriterQueue::with_limit(0, 32 * 1024, None);
+        let control = ClientControlWriter::queue(queue.clone());
+        let state = |revision| vec![revision; 8 * 1024];
+        control.send_state(state(1)).unwrap();
+        let claimed = queue.recv().unwrap();
+        for revision in 2..=250 {
+            control.send_state(state(revision)).unwrap();
+        }
+        assert_eq!(claimed, ClientWriteItem::Control(state(1)));
+        queue.release(claimed.retained_control_bytes().unwrap());
+        assert_eq!(queue.recv(), Some(ClientWriteItem::Control(state(250))));
+        drop(control);
+        assert_eq!(queue.recv(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_byte_cap_disconnects_and_releases_blocked_transport_threads() {
+        assert_byte_cap_releases_transport_threads();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_byte_cap_releases_blocked_writer_and_reader() {
+        assert_byte_cap_releases_transport_threads();
+    }
+
+    fn assert_byte_cap_releases_transport_threads() {
+        let (mut client, server, _path) = local_stream_pair("client-byte-cap");
+        #[cfg(unix)]
+        limit_local_stream_buffers(&server);
+        let queue =
+            ClientWriterQueue::with_limit(15, 512 * 1024, Some(server.try_clone().unwrap()));
+        let control = ClientControlWriter::queue(queue.clone());
+        let write_stream = server.try_clone().unwrap();
+        let (events, mut event_rx) = mpsc::channel(8);
+        let read_events = events.clone();
+        let (reader_done_tx, reader_done) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let result =
+                client_read_loop(server, 15, &read_events, &Arc::new(AtomicBool::new(false)));
+            reader_done_tx.send(result).unwrap();
+        });
+        let writer_queue = queue.clone();
+        let (writer_done_tx, writer_done) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            client_writer_loop(write_stream, 15, writer_queue, events);
+            writer_done_tx.send(()).unwrap();
+        });
+
+        control.send(vec![0; 256 * 1024]).unwrap();
+        // Reading one byte proves the first frame has been claimed by the writer.
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let first_reader = std::thread::spawn(move || {
+            let mut first = [0; 1];
+            let result = std::io::Read::read_exact(&mut client, &mut first);
+            first_tx.send((result, client)).unwrap();
+        });
+        let (first_result, _client) = first_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        first_result.unwrap();
+        first_reader.join().unwrap();
+        assert!(control.send(vec![0; 256 * 1024]).is_err());
+        writer_done.recv_timeout(Duration::from_secs(2)).unwrap();
+        reader_done
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        writer.join().unwrap();
+        reader.join().unwrap();
+        assert!(matches!(
+            recv_server_event(&mut event_rx, "overflow disconnect"),
+            ServerEvent::ClientDisconnected { client_id: 15 }
+        ));
+        assert_eq!(queue.recv(), None);
+        assert!(control.send(vec![1]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graphics_render_backlog_does_not_charge_the_control_cap() {
+        let (client, server, _path) = local_stream_pair("graphics-control-budget");
+        limit_local_stream_buffers(&server);
+        client
+            .set_recv_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let queue = ClientWriterQueue::with_limit(21, 1024, Some(server.try_clone().unwrap()));
+        let output = ClientWriter {
+            control: ClientControlWriter::queue(queue.clone()),
+            render: ClientRenderWriter::queue(queue.clone()),
+        };
+        let (events, mut event_rx) = mpsc::channel(8);
+        let worker_queue = queue.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            client_writer_loop(server, 21, worker_queue, events);
+            done_tx.send(()).unwrap();
+        });
+        let graphics = |image| {
+            frame_server_message(&ServerMessage::Graphics {
+                bytes: vec![image; 32 * 1024],
+            })
+        };
+
+        output.render.try_send(graphics(1)).unwrap();
+        assert!(matches!(
+            recv_server_event(&mut event_rx, "first graphics claimed"),
+            ServerEvent::ClientWriterDrained { client_id: 21 }
+        ));
+        output.render.try_send(graphics(2)).unwrap();
+        output.render.send_ordered(graphics(3)).unwrap();
+        output
+            .control
+            .send(frame_server_message(&ServerMessage::WindowTitle {
+                title: Some("control still works".into()),
+            }))
+            .unwrap();
+
+        let mut reader = client;
+        let mut next_image = 1;
+        let mut received_control = false;
+        for _ in 0..4 {
+            let message: ServerMessage =
+                protocol::read_message(&mut reader, MAX_GRAPHICS_FRAME_SIZE).unwrap();
+            match message {
+                ServerMessage::Graphics { bytes } => {
+                    assert_eq!(bytes.first().copied(), Some(next_image));
+                    assert_eq!(bytes.len(), 32 * 1024);
+                    next_image += 1;
+                }
+                ServerMessage::WindowTitle { title } => {
+                    assert_eq!(title.as_deref(), Some("control still works"));
+                    assert!(!received_control);
+                    received_control = true;
+                }
+                _ => panic!("expected graphics or the reliable control"),
+            }
+        }
+        assert_eq!(next_image, 4);
+        assert!(received_control);
+        output
+            .control
+            .send(frame_server_message(&ServerMessage::ReloadSoundConfig))
+            .unwrap();
+        let last: ServerMessage = protocol::read_message(&mut reader, MAX_FRAME_SIZE).unwrap();
+        assert_eq!(last, ServerMessage::ReloadSoundConfig);
+        drop(output);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        while let Ok(event) = event_rx.try_recv() {
+            assert!(matches!(
+                event,
+                ServerEvent::ClientWriterDrained { client_id: 21 }
+            ));
+        }
+    }
+
+    #[test]
     fn client_writer_queue_keeps_render_slot_bounded() {
         let (writer, _queue) = test_queue_writer();
         let first = frame_server_message(&ServerMessage::WindowTitle {
@@ -944,6 +1880,30 @@ mod tests {
         assert!(matches!(
             writer.render.try_send(second),
             Err(TrySendError::Full(_))
+        ));
+    }
+
+    #[test]
+    fn ordered_direct_follows_older_render_and_stays_bounded() {
+        let (writer, queue) = test_queue_writer();
+        writer.render.try_send(b"old".to_vec()).unwrap();
+        writer.render.send_ordered(b"direct".to_vec()).unwrap();
+        assert!(matches!(
+            writer.render.send_ordered(b"second".to_vec()),
+            Err(TrySendError::Full(_))
+        ));
+        writer.render.try_send(b"new".to_vec()).unwrap();
+
+        for expected in [b"old".as_slice(), b"direct", b"new"] {
+            assert_eq!(
+                queue.recv(),
+                Some(ClientWriteItem::Render(expected.to_vec()))
+            );
+        }
+        queue.close_writer();
+        assert!(matches!(
+            writer.render.send_ordered(b"closed".to_vec()),
+            Err(TrySendError::Disconnected(_))
         ));
     }
 
@@ -1071,6 +2031,142 @@ mod tests {
         ));
     }
 
+    /// Keeps both kernel socket buffers far below the frame size so the writer must
+    /// block for the observer instead of accepting the whole frame at once. Without
+    /// this the reset path would only be exercised when the platform default buffers
+    /// happen to be smaller than the frame.
+    #[cfg(unix)]
+    fn limit_local_stream_buffers(stream: &LocalStream) {
+        use std::os::fd::AsRawFd as _;
+
+        let LocalStream::UdSocket(socket) = stream;
+        let bytes: libc::c_int = 64 * 1024;
+        for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            let result = unsafe {
+                libc::setsockopt(
+                    socket.inner().as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    std::ptr::addr_of!(bytes).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(result, 0, "setsockopt({option}) failed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observer_write_timeout_resets_when_sending_makes_progress() {
+        use std::io::Read as _;
+
+        // A slow observer that keeps draining must not be disconnected, because every
+        // partial write resets the writer's deadline. Keep the drain cadence far below
+        // the write timeout so a loaded runner's scheduler jitter cannot manufacture a
+        // stall, while the transfer still outlasts the timeout so the reset is required
+        // (otherwise the writer could finish within one timeout window without resetting).
+        const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+        const DRAIN_INTERVAL: Duration = Duration::from_millis(25);
+        const TOTAL_BYTES: usize = 1024 * 1024;
+
+        let (mut client, mut server, _path) = local_stream_pair("slow-observer");
+        limit_local_stream_buffers(&server);
+        limit_local_stream_buffers(&client);
+        server.set_send_timeout(Some(WRITE_TIMEOUT)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let worker = std::thread::spawn(move || {
+            assert!(write_framed_bytes(&mut server, &vec![b'x'; TOTAL_BYTES]));
+        });
+        client
+            .set_recv_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut received = 0;
+        let mut buffer = [0; 16 * 1024];
+        while received < TOTAL_BYTES {
+            let count = client.read(&mut buffer).unwrap();
+            assert_ne!(count, 0, "observer disconnected while making progress");
+            received += count;
+            std::thread::sleep(DRAIN_INTERVAL);
+        }
+        worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_observer_timeout_releases_writer_and_reader() {
+        let (mut client, server, _path) = local_stream_pair("stalled-observer");
+        let writer_stream = server.try_clone().expect("clone writer stream");
+        let (writer, queue) = test_queue_writer();
+        let (events, event_rx) = mpsc::channel(8);
+        let reader_events = events.clone();
+        let (reader_done_tx, reader_done) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let result = client_read_loop(
+                server,
+                14,
+                &reader_events,
+                &Arc::new(AtomicBool::new(false)),
+            );
+            let _ = reader_done_tx.send(result);
+        });
+        protocol::write_message(
+            &mut client,
+            &ClientMessage::ObserveTerminal {
+                target: "w1:p1".into(),
+            },
+        )
+        .expect("observe request");
+        let mut event_rx = event_rx;
+        assert!(matches!(
+            event_rx.blocking_recv(),
+            Some(ServerEvent::ClientObserveTerminal { client_id: 14, .. })
+        ));
+        let LocalStream::UdSocket(socket) = &writer_stream;
+        assert_eq!(
+            socket.inner().write_timeout().unwrap(),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(socket.inner().read_timeout().unwrap(), None);
+        let mut resize = Vec::new();
+        protocol::write_message(
+            &mut resize,
+            &ClientMessage::Resize {
+                cols: 80,
+                rows: 24,
+                cell_width_px: 0,
+                cell_height_px: 0,
+                pixel_mouse: false,
+            },
+        )
+        .unwrap();
+        client.write_all(&resize[..2]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        client.write_all(&resize[2..]).unwrap();
+        assert!(matches!(
+            event_rx.blocking_recv(),
+            Some(ServerEvent::ClientResize { client_id: 14, .. })
+        ));
+        writer_stream
+            .set_send_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let (writer_done_tx, writer_done) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            client_writer_loop(writer_stream, 14, queue, events);
+            let _ = writer_done_tx.send(());
+        });
+        writer.render.try_send(vec![0; 4 * 1024 * 1024]).unwrap();
+        writer_done
+            .recv_timeout(Duration::from_millis(350))
+            .expect("writer timed out");
+        reader_done
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader released")
+            .unwrap();
+        worker.join().unwrap();
+        reader.join().unwrap();
+        assert!(writer.control.send(vec![1]).is_err());
+    }
+
     #[test]
     fn clamp_terminal_size_zero_zero() {
         assert_eq!(
@@ -1103,51 +2199,59 @@ mod tests {
     }
 
     #[test]
-    fn parse_client_keybindings_accepts_local_profile() {
-        let keybindings = parse_client_keybindings(ClientKeybindings::Local {
-            keys_toml: r#"
-[keys]
-prefix = "ctrl+a"
-new_tab = "prefix+t"
-
-[[keys.command]]
-key = "prefix+g"
-command = "lazygit"
-"#
-            .to_owned(),
-        })
-        .expect("valid client keybindings")
-        .expect("local profile");
-
-        assert_eq!(keybindings.prefix.0, crossterm::event::KeyCode::Char('a'));
-        assert!(keybindings
-            .keybinds
-            .new_tab
-            .bindings
-            .iter()
-            .any(|binding| binding.label == "prefix+t"));
-        assert!(keybindings.keybinds.custom_commands.is_empty());
+    fn client_shell_geometry_rejects_unsafe_dimensions_and_cell_sizes() {
+        assert!(client_shell_geometry_error(
+            crate::protocol::ClientSurfaceSize { cols: 80, rows: 24 },
+            8,
+            16,
+        )
+        .is_none());
+        assert!(client_shell_geometry_error(
+            crate::protocol::ClientSurfaceSize {
+                cols: MAX_CLIENT_SHELL_DIMENSION,
+                rows: MAX_CLIENT_SHELL_DIMENSION,
+            },
+            8,
+            16,
+        )
+        .is_some());
+        assert!(client_shell_geometry_error(
+            crate::protocol::ClientSurfaceSize { cols: 80, rows: 24 },
+            MAX_CLIENT_CELL_SIZE_PX + 1,
+            16,
+        )
+        .is_some());
     }
 
     #[test]
-    fn parse_client_keybindings_tolerates_disabled_bindings() {
-        let keybindings = parse_client_keybindings(ClientKeybindings::Local {
-            keys_toml: r#"
-[keys]
-new_tab = "ctrl+notakey"
-"#
-            .to_owned(),
-        })
-        .expect("diagnostic-only client keybindings should be accepted")
-        .expect("local profile");
+    fn unknown_endpoint_method_returns_correlated_error() {
+        let decoded = decode_endpoint_request(
+            r#"{"id":"req-1","method":"plugin.future","params":{"value":1}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            decoded,
+            DecodedEndpointRequest::Error {
+                request_id,
+                code: "unsupported_method",
+                ..
+            } if request_id == "req-1"
+        ));
+    }
 
-        assert!(keybindings.keybinds.new_tab.bindings.is_empty());
-        assert!(keybindings
-            .keybinds
-            .next_tab
-            .bindings
-            .iter()
-            .any(|binding| binding.label == "prefix+n"));
+    #[test]
+    fn malformed_known_endpoint_method_returns_correlated_error() {
+        let decoded =
+            decode_endpoint_request(r#"{"id":"req-2","method":"workspace.focus","params":{}}"#)
+                .unwrap();
+        assert!(matches!(
+            decoded,
+            DecodedEndpointRequest::Error {
+                request_id,
+                code: "invalid_request",
+                ..
+            } if request_id == "req-2"
+        ));
     }
 
     #[test]
@@ -1162,15 +2266,13 @@ new_tab = "ctrl+notakey"
 
         protocol::write_message(
             &mut client_stream,
-            &ClientMessage::Hello {
+            &ClientMessage::TerminalHello {
                 version: PROTOCOL_VERSION,
                 cols: 100,
                 rows: 30,
                 cell_width_px: 8,
                 cell_height_px: 16,
-                requested_encoding: RenderEncoding::TerminalAnsi,
-                keybindings: ClientKeybindings::Server,
-                launch_mode: ClientLaunchMode::App,
+                pixel_mouse: true,
             },
         )
         .expect("write hello");
@@ -1200,17 +2302,13 @@ new_tab = "ctrl+notakey"
                 rows,
                 cell_width_px,
                 cell_height_px,
-                render_encoding,
-                keybindings,
-                direct_attach_requested,
+                pixel_mouse,
                 writer,
             } => {
                 assert_eq!(client_id, 42);
                 assert_eq!((cols, rows), (100, 30));
                 assert_eq!((cell_width_px, cell_height_px), (8, 16));
-                assert_eq!(render_encoding, RenderEncoding::TerminalAnsi);
-                assert!(keybindings.is_none());
-                assert!(!direct_attach_requested);
+                assert!(pixel_mouse);
                 drop(writer);
             }
             other => panic!("expected ClientConnected, got {other:?}"),
@@ -1225,59 +2323,57 @@ new_tab = "ctrl+notakey"
     }
 
     #[test]
-    fn handshake_marks_terminal_attach_launch_mode() {
-        let (mut client_stream, server_stream, _path) =
-            local_stream_pair("client-handshake-terminal-attach");
+    fn dedicated_client_shell_handshake_uses_surface_viewport() {
+        let (mut client_stream, server_stream, _path) = local_stream_pair("client-shell-handshake");
         let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
         let should_quit = Arc::new(AtomicBool::new(false));
         let handshake_quit = should_quit.clone();
         let handle = std::thread::spawn(move || {
-            handle_client_handshake(server_stream, 42, &server_event_tx, &handshake_quit)
+            handle_client_handshake(server_stream, 43, &server_event_tx, &handshake_quit)
         });
 
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::Hello {
-                version: PROTOCOL_VERSION,
-                cols: 100,
-                rows: 30,
-                cell_width_px: 8,
-                cell_height_px: 16,
-                requested_encoding: RenderEncoding::TerminalAnsi,
-                keybindings: ClientKeybindings::Server,
-                launch_mode: ClientLaunchMode::TerminalAttach,
-            },
-        )
-        .expect("write hello");
+        protocol::write_message(&mut client_stream, &endpoint_hello(80, 29))
+            .expect("write shell hello");
 
         let welcome: ServerMessage =
             protocol::read_message(&mut client_stream, MAX_FRAME_SIZE).expect("read welcome");
-        match welcome {
-            ServerMessage::Welcome {
-                version,
-                encoding,
-                error,
-            } => {
-                assert_eq!(version, PROTOCOL_VERSION);
-                assert_eq!(encoding, RenderEncoding::TerminalAnsi);
-                assert_eq!(error, None);
-            }
-            other => panic!("expected Welcome, got {other:?}"),
-        }
-
+        let welcome = endpoint_welcome(welcome);
+        assert_eq!(welcome.generation, ENDPOINT_PROTOCOL_GENERATION);
+        assert!(welcome.error.is_none());
         match server_event_rx
             .blocking_recv()
-            .expect("client connected event")
+            .expect("client shell connected event")
         {
-            ServerEvent::ClientConnected {
-                direct_attach_requested,
+            ServerEvent::ClientShellConnected {
+                client_id,
+                surface_cols,
+                surface_rows,
+                cell_width_px,
+                cell_height_px,
+                pixel_mouse,
+                direct_graphics,
+                endpoint_keybindings,
+                mouse_capture,
+                surface_active,
+                surface_reuse,
+                surface_delta,
+                surface_scroll,
                 writer,
-                ..
             } => {
-                assert!(direct_attach_requested);
+                assert!(!surface_reuse);
+                assert!(!surface_delta);
+                assert!(!surface_scroll);
+                assert_eq!(client_id, 43);
+                assert_eq!((surface_cols, surface_rows), (80, 29));
+                assert_eq!((cell_width_px, cell_height_px), (8, 16));
+                assert!(pixel_mouse);
+                assert!(direct_graphics);
+                assert!(endpoint_keybindings);
+                assert!(mouse_capture);
+                assert!(surface_active);
                 drop(writer);
             }
-            other => panic!("expected ClientConnected, got {other:?}"),
+            other => panic!("expected ClientShellConnected, got {other:?}"),
         }
 
         drop(client_stream);
@@ -1286,6 +2382,209 @@ new_tab = "ctrl+notakey"
             .join()
             .expect("handshake thread join")
             .expect("handshake thread result");
+    }
+
+    #[test]
+    fn endpoint_health_waits_for_registration_but_not_the_initial_snapshot() {
+        let (mut client, server, _path) = local_stream_pair("startup-health");
+        let (events, mut pending) = mpsc::channel(1);
+        events
+            .blocking_send(ServerEvent::ClientWriterDrained { client_id: 99 })
+            .unwrap();
+        let server_events = events.clone();
+        let server_thread = std::thread::spawn(move || {
+            handle_client_handshake(
+                server,
+                43,
+                &server_events,
+                &Arc::new(AtomicBool::new(false)),
+            )
+        });
+        let mut reader = client.try_clone().unwrap();
+        let (messages, received) = std::sync::mpsc::channel();
+        let client_thread = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let message: ServerMessage =
+                    protocol::read_message(&mut reader, MAX_FRAME_SIZE).unwrap();
+                messages.send(message).unwrap();
+            }
+        });
+        protocol::write_message(&mut client, &endpoint_hello(80, 29)).unwrap();
+        let welcome = endpoint_welcome(received.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(welcome.error.is_none());
+        let ping = ClientMessage::EndpointControl {
+            kind: crate::protocol::endpoint::HEALTH_PING_KIND.into(),
+            data: "startup".into(),
+        };
+        protocol::write_message(&mut client, &ping).unwrap();
+        assert!(matches!(
+            received.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(matches!(
+            pending.blocking_recv(),
+            Some(ServerEvent::ClientWriterDrained { client_id: 99 })
+        ));
+        let Some(ServerEvent::ClientShellConnected { writer, .. }) = pending.blocking_recv() else {
+            panic!("registration must precede other client events");
+        };
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ServerMessage::EndpointControl { kind, .. }
+                if kind == crate::protocol::endpoint::HEALTH_PONG_KIND
+        ));
+
+        // Registered transports answer health checks while the state loop is still busy.
+        events
+            .blocking_send(ServerEvent::ClientWriterDrained { client_id: 99 })
+            .unwrap();
+        protocol::write_message(&mut client, &ping).unwrap();
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ServerMessage::EndpointControl { kind, .. }
+                if kind == crate::protocol::endpoint::HEALTH_PONG_KIND
+        ));
+        protocol::write_message(&mut client, &ClientMessage::Detach).unwrap();
+        assert!(matches!(
+            pending.blocking_recv(),
+            Some(ServerEvent::ClientWriterDrained { client_id: 99 })
+        ));
+        assert!(matches!(
+            pending.blocking_recv(),
+            Some(ServerEvent::ClientDetach { client_id: 43 })
+        ));
+        server_thread.join().unwrap().unwrap();
+        client_thread.join().unwrap();
+        drop(writer);
+    }
+
+    #[test]
+    fn dedicated_client_shell_handshake_rejects_empty_surface() {
+        let (mut client_stream, server_stream, _path) =
+            local_stream_pair("client-shell-empty-surface");
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let handshake_quit = should_quit.clone();
+        let handle = std::thread::spawn(move || {
+            handle_client_handshake(server_stream, 43, &server_event_tx, &handshake_quit)
+        });
+
+        protocol::write_message(&mut client_stream, &endpoint_hello(0, 29))
+            .expect("write empty shell hello");
+
+        let welcome: ServerMessage =
+            protocol::read_message(&mut client_stream, MAX_FRAME_SIZE).expect("read welcome");
+        let welcome = endpoint_welcome(welcome);
+        assert!(welcome
+            .error
+            .is_some_and(|error| error.message.contains("non-empty pane surface")));
+        handle
+            .join()
+            .expect("handshake thread join")
+            .expect("handshake thread result");
+        assert!(server_event_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn client_read_loop_stops_after_detach() {
+        let (mut client_stream, server_stream, _path) = local_stream_pair("client-read-detach");
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let read_quit = should_quit.clone();
+        let handle = std::thread::spawn(move || {
+            client_read_loop(server_stream, 7, &server_event_tx, &read_quit)
+        });
+
+        let mut messages = Vec::new();
+        protocol::write_message(&mut messages, &ClientMessage::Detach).unwrap();
+        protocol::write_message(
+            &mut messages,
+            &ClientMessage::ClipboardImage {
+                target: crate::protocol::ClientClipboardImageTarget::DirectTerminal,
+                extension: "png".into(),
+                data: vec![1, 2, 3],
+            },
+        )
+        .unwrap();
+        client_stream
+            .write_all(&messages)
+            .expect("write detach and trailing message");
+
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "detach event"),
+            ServerEvent::ClientDetach { client_id: 7 }
+        ));
+        handle
+            .join()
+            .expect("read thread join")
+            .expect("read thread result");
+        assert!(server_event_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn client_read_loop_ignores_unknown_endpoint_control() {
+        let (mut client_stream, server_stream, _path) =
+            local_stream_pair("client-read-future-control");
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let read_quit = should_quit.clone();
+        let handle = std::thread::spawn(move || {
+            client_read_loop(server_stream, 7, &server_event_tx, &read_quit)
+        });
+
+        protocol::write_message(
+            &mut client_stream,
+            &ClientMessage::EndpointControl {
+                kind: "future.optional.v1".into(),
+                data: "{}".into(),
+            },
+        )
+        .unwrap();
+        protocol::write_message(&mut client_stream, &ClientMessage::Detach).unwrap();
+
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "detach after future control"),
+            ServerEvent::ClientDetach { client_id: 7 }
+        ));
+        handle
+            .join()
+            .expect("read thread join")
+            .expect("read thread result");
+    }
+
+    #[test]
+    fn client_read_loop_closes_on_unsafe_shell_resize() {
+        let (mut client_stream, server_stream, _path) =
+            local_stream_pair("client-read-unsafe-resize");
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let read_quit = should_quit.clone();
+        let handle = std::thread::spawn(move || {
+            client_read_loop(server_stream, 7, &server_event_tx, &read_quit)
+        });
+
+        protocol::write_message(
+            &mut client_stream,
+            &ClientMessage::ClientShellResize {
+                cell_width_px: 8,
+                cell_height_px: 16,
+                surface_size: crate::protocol::ClientSurfaceSize {
+                    cols: MAX_CLIENT_SHELL_DIMENSION,
+                    rows: MAX_CLIENT_SHELL_DIMENSION,
+                },
+                pixel_mouse: false,
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "unsafe resize disconnect"),
+            ServerEvent::ClientDisconnected { client_id: 7 }
+        ));
+        handle
+            .join()
+            .expect("read thread join")
+            .expect("read thread result");
     }
 
     #[test]
@@ -1424,61 +2723,8 @@ new_tab = "ctrl+notakey"
     }
 
     #[test]
-    fn client_read_loop_forwards_input_events() {
-        let (mut client_stream, server_stream, _path) = local_stream_pair("client-read-events");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let should_quit = Arc::new(AtomicBool::new(false));
-        let read_quit = should_quit.clone();
-        let handle = std::thread::spawn(move || {
-            client_read_loop(server_stream, 7, &server_event_tx, &read_quit)
-        });
-        let events = vec![
-            ClientInputEvent::Key {
-                code: crate::protocol::ClientKeyCode::Enter,
-                modifiers: 0,
-                kind: crate::protocol::ClientKeyKind::Press,
-
-                repeat_count: 1,
-                generated_text: None,
-                source: crate::protocol::ClientKeySource::Synthesized,
-            },
-            ClientInputEvent::FocusGained,
-        ];
-
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::InputEvents {
-                events: events.clone(),
-            },
-        )
-        .expect("write input events");
-
-        match server_event_rx
-            .blocking_recv()
-            .expect("client input events event")
-        {
-            ServerEvent::ClientInputEvents {
-                client_id,
-                events: actual,
-            } => {
-                assert_eq!(client_id, 7);
-                assert_eq!(actual, events);
-            }
-            other => panic!("expected ClientInputEvents, got {other:?}"),
-        }
-
-        drop(client_stream);
-        should_quit.store(true, Ordering::Release);
-        handle
-            .join()
-            .expect("read thread join")
-            .expect("read thread result");
-    }
-
-    #[test]
-    fn client_read_loop_rejects_oversized_input_event_batch() {
-        let (mut client_stream, server_stream, _path) =
-            local_stream_pair("client-read-oversized-events");
+    fn client_read_loop_uses_authoritative_shell_resize_surface() {
+        let (mut client_stream, server_stream, _path) = local_stream_pair("client-read-resize");
         let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
         let should_quit = Arc::new(AtomicBool::new(false));
         let read_quit = should_quit.clone();
@@ -1488,154 +2734,126 @@ new_tab = "ctrl+notakey"
 
         protocol::write_message(
             &mut client_stream,
-            &ClientMessage::InputEvents {
-                events: vec![ClientInputEvent::FocusGained; MAX_INPUT_EVENT_BATCH + 1],
+            &ClientMessage::ClientShellResize {
+                cell_width_px: 8,
+                cell_height_px: 16,
+                surface_size: crate::protocol::ClientSurfaceSize { cols: 60, rows: 15 },
+                pixel_mouse: true,
             },
         )
-        .expect("write oversized input events");
-
-        match server_event_rx
-            .blocking_recv()
-            .expect("client disconnected event")
-        {
-            ServerEvent::ClientDisconnected { client_id } => assert_eq!(client_id, 7),
-            other => panic!("expected ClientDisconnected, got {other:?}"),
-        }
-
-        drop(client_stream);
-        should_quit.store(true, Ordering::Release);
-        handle
-            .join()
-            .expect("read thread join")
-            .expect("read thread result");
-    }
-
-    #[test]
-    fn client_read_loop_rejects_oversized_input_event_paste() {
-        let (mut client_stream, server_stream, _path) =
-            local_stream_pair("client-read-oversized-paste");
-        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
-        let should_quit = Arc::new(AtomicBool::new(false));
-        let read_quit = should_quit.clone();
-        let handle = std::thread::spawn(move || {
-            client_read_loop(server_stream, 7, &server_event_tx, &read_quit)
-        });
-
-        let maximum = vec![
-            ClientInputEvent::Paste {
-                text: "x".repeat(MAX_INPUT_PAYLOAD / 2),
-            },
-            ClientInputEvent::Paste {
-                text: "y".repeat(MAX_INPUT_PAYLOAD - (MAX_INPUT_PAYLOAD / 2)),
-            },
-        ];
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::InputEvents {
-                events: maximum.clone(),
-            },
-        )
-        .expect("write maximum-size structured paste");
-
-        match recv_server_event(&mut server_event_rx, "maximum-size structured paste") {
-            ServerEvent::ClientInputEvents { client_id, events } => {
-                assert_eq!(client_id, 7);
-                assert_eq!(events, maximum);
-            }
-            other => panic!("expected maximum-size ClientInputEvents, got {other:?}"),
-        }
-
-        let oversized = vec![
-            ClientInputEvent::FocusGained,
-            ClientInputEvent::Paste {
-                text: "x".repeat(MAX_INPUT_PAYLOAD / 2),
-            },
-            ClientInputEvent::Paste {
-                text: "y".repeat(MAX_INPUT_PAYLOAD - (MAX_INPUT_PAYLOAD / 2) + 1),
-            },
-            ClientInputEvent::FocusLost,
-            ClientInputEvent::Paste {
-                text: "tail".to_owned(),
-            },
-        ];
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::InputEvents { events: oversized },
-        )
-        .expect("write oversized structured paste");
-
-        match recv_server_event(&mut server_event_rx, "oversized structured paste rejection") {
-            ServerEvent::ClientPasteRejected {
-                client_id,
-                size,
-                max,
-            } => {
-                assert_eq!(client_id, 7);
-                assert_eq!(size, MAX_INPUT_PAYLOAD + 5);
-                assert_eq!(max, MAX_INPUT_PAYLOAD);
-            }
-            other => panic!("expected ClientPasteRejected, got {other:?}"),
-        }
-
-        let valid = vec![ClientInputEvent::FocusGained];
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::InputEvents {
-                events: valid.clone(),
-            },
-        )
-        .expect("write valid structured input after rejection");
-
-        match recv_server_event(&mut server_event_rx, "structured input after rejection") {
-            ServerEvent::ClientInputEvents { client_id, events } => {
-                assert_eq!(client_id, 7);
-                assert_eq!(events, valid);
-            }
-            other => panic!("expected ClientInputEvents after rejection, got {other:?}"),
-        }
-
-        drop(client_stream);
-        should_quit.store(true, Ordering::Release);
-        handle
-            .join()
-            .expect("read thread join")
-            .expect("read thread result");
-    }
-
-    #[test]
-    fn structured_input_limits_charge_grouped_repeats_and_text_payloads() {
-        let grouped = ClientInputEvent::Key {
-            code: crate::protocol::ClientKeyCode::Char('x'),
-            modifiers: 0,
-            kind: crate::protocol::ClientKeyKind::Press,
-            repeat_count: (MAX_INPUT_EVENT_BATCH + 1) as u16,
-            generated_text: None,
-            source: crate::protocol::ClientKeySource::Synthesized,
-        };
-        assert_eq!(
-            input_event_limit(&[grouped]),
-            InputEventLimit::TooManyEvents
-        );
-
-        let repeated_text = ClientInputEvent::Key {
-            code: crate::protocol::ClientKeyCode::Char('x'),
-            modifiers: 0,
-            kind: crate::protocol::ClientKeyKind::Press,
-            repeat_count: MAX_INPUT_EVENT_BATCH as u16,
-            generated_text: Some("x".repeat((MAX_INPUT_PAYLOAD / MAX_INPUT_EVENT_BATCH) + 1)),
-            source: crate::protocol::ClientKeySource::Synthesized,
-        };
+        .expect("write shell resize");
         assert!(matches!(
-            input_event_limit(&[repeated_text]),
-            InputEventLimit::InputPayloadTooLarge { size } if size > MAX_INPUT_PAYLOAD
+            recv_server_event(&mut server_event_rx, "shell resize"),
+            ServerEvent::ClientShellResize {
+                client_id: 7,
+                surface_cols: 60,
+                surface_rows: 15,
+                cell_width_px: 8,
+                cell_height_px: 16,
+                pixel_mouse: true,
+            }
         ));
 
-        let text = ClientInputEvent::TextCommit("x".repeat(MAX_INPUT_PAYLOAD + 1));
-        assert_eq!(
-            input_event_limit(&[text]),
-            InputEventLimit::InputPayloadTooLarge {
-                size: MAX_INPUT_PAYLOAD + 1
+        protocol::write_message(&mut client_stream, &ClientMessage::Detach).expect("write detach");
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "detach event"),
+            ServerEvent::ClientDetach { client_id: 7 }
+        ));
+        handle
+            .join()
+            .expect("read thread join")
+            .expect("read thread result");
+    }
+
+    #[test]
+    fn client_read_loop_keeps_single_host_theme_updates_ordered_and_palette_bounded() {
+        let (mut client_stream, server_stream, _path) = local_stream_pair("client-read-host-theme");
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let read_quit = should_quit.clone();
+        let handle = std::thread::spawn(move || {
+            client_read_loop(server_stream, 7, &server_event_tx, &read_quit)
+        });
+
+        let colors = (0..=u8::MAX)
+            .map(|index| {
+                (
+                    index,
+                    crate::protocol::ClientHostColor {
+                        r: index,
+                        g: 0,
+                        b: 0,
+                    },
+                )
+            })
+            .collect();
+        protocol::write_message(
+            &mut client_stream,
+            &ClientMessage::ClientShellHostTheme {
+                update: crate::protocol::ClientHostThemeUpdate::PaletteColors(colors),
+            },
+        )
+        .expect("write bounded palette update");
+        protocol::write_message(
+            &mut client_stream,
+            &ClientMessage::ClientShellHostTheme {
+                update: crate::protocol::ClientHostThemeUpdate::Appearance(
+                    crate::protocol::ClientHostAppearance::Dark,
+                ),
+            },
+        )
+        .expect("write ordered appearance update");
+
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "bounded palette update"),
+            ServerEvent::ClientShellHostTheme {
+                client_id: 7,
+                update: crate::protocol::ClientHostThemeUpdate::PaletteColors(colors),
+            } if colors.len() == 256
+        ));
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "ordered appearance update"),
+            ServerEvent::ClientShellHostTheme {
+                client_id: 7,
+                update: crate::protocol::ClientHostThemeUpdate::Appearance(
+                    crate::protocol::ClientHostAppearance::Dark
+                ),
             }
+        ));
+
+        let colors = vec![(0, crate::protocol::ClientHostColor { r: 0, g: 0, b: 0 },); 257];
+        protocol::write_message(
+            &mut client_stream,
+            &ClientMessage::ClientShellHostTheme {
+                update: crate::protocol::ClientHostThemeUpdate::PaletteColors(colors),
+            },
+        )
+        .expect("write oversized palette update");
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "oversized palette disconnect"),
+            ServerEvent::ClientDisconnected { client_id: 7 }
+        ));
+
+        drop(client_stream);
+        should_quit.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("read thread join")
+            .expect("read thread result");
+    }
+
+    #[test]
+    fn pane_input_limits_charge_scroll_repeats() {
+        let oversized_scroll = ClientPaneInputEvent::Mouse {
+            kind: crate::protocol::ClientMouseKind::ScrollUp,
+            position: crate::protocol::ClientMousePosition::Cell { column: 0, row: 0 },
+            geometry: None,
+            modifiers: 0,
+            lines: (MAX_INPUT_EVENT_BATCH + 1) as u16,
+        };
+        assert_eq!(
+            pane_input_event_limit(&[oversized_scroll]),
+            InputEventLimit::TooManyEvents
         );
     }
 
