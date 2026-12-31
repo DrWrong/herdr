@@ -1438,3 +1438,142 @@ contains = ["active"]
 "#;
     assert!(parse_manifest(manifest).is_err());
 }
+
+#[test]
+fn antigravity_manifest_detects_standalone_esc_cancel_queued_footer_and_multiline_steps() {
+    with_manifest_dirs("agy-working-rules", || {
+        // Standalone "esc to cancel" line directly under the divider.
+        let standalone_footer = explain(
+            Agent::Antigravity,
+            concat!(
+                "────────────────────────────────────────────────────────────\n",
+                ">\n",
+                "────────────────────────────────────────────────────────────\n",
+                "esc to cancel   auto · Gemini Neon · high\n",
+            ),
+        );
+        assert_eq!(standalone_footer.state, AgentState::Working);
+        assert_eq!(
+            standalone_footer
+                .matched_rule
+                .as_ref()
+                .map(|r| r.id.as_str()),
+            Some("esc_cancel_footer_working")
+        );
+        assert!(standalone_footer.visible_working);
+
+        // "esc to cancel" line followed by a queued-messages footer row.
+        let queued_below_esc = explain(
+            Agent::Antigravity,
+            concat!(
+                "────────────────────────────────────────────────────────────\n",
+                "esc to cancel   auto · Gemini Neon · high\n",
+                "press ↑ to edit queued messages\n",
+            ),
+        );
+        assert_eq!(queued_below_esc.state, AgentState::Working);
+        assert_eq!(
+            queued_below_esc
+                .matched_rule
+                .as_ref()
+                .map(|r| r.id.as_str()),
+            Some("esc_cancel_footer_working")
+        );
+
+        // Footer showing only "press ↑ to edit queued messages" while busy.
+        let queued_only_footer = explain(
+            Agent::Antigravity,
+            concat!(
+                "────────────────────────────────────────────────────────────\n",
+                "> follow-up\n",
+                "────────────────────────────────────────────────────────────\n",
+                "press ↑ to edit queued messages   auto · Gemini Neon · high\n",
+            ),
+        );
+        assert_eq!(queued_only_footer.state, AgentState::Working);
+        assert_eq!(
+            queued_only_footer
+                .matched_rule
+                .as_ref()
+                .map(|r| r.id.as_str()),
+            Some("queued_messages_footer_working")
+        );
+
+        // Multi-line "3/7 steps" spinner without an esc-cancel footer.
+        let multiline_steps_spinner = explain(
+            Agent::Antigravity,
+            concat!(
+                "⠋ 3/7 steps\n",
+                "  ✓ Fetch upstream commits\n",
+                "  ⠋ Resolve merge conflicts\n",
+                "  ○ Run test suite\n",
+                "────────────────────────────────────────────────────────────\n",
+                ">\n",
+                "────────────────────────────────────────────────────────────\n",
+            ),
+        );
+        assert_eq!(multiline_steps_spinner.state, AgentState::Working);
+        assert_eq!(
+            multiline_steps_spinner
+                .matched_rule
+                .as_ref()
+                .map(|r| r.id.as_str()),
+            Some("spinner_working")
+        );
+
+        // Dialogs outrank working footer rules and remain blocked.
+        let permission_dialog = explain(
+            Agent::Antigravity,
+            concat!(
+                "↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n",
+                "esc to cancel\n",
+            ),
+        );
+        assert_eq!(permission_dialog.state, AgentState::Blocked);
+        assert_eq!(
+            permission_dialog
+                .matched_rule
+                .as_ref()
+                .map(|r| r.id.as_str()),
+            Some("permission_prompt")
+        );
+
+        let question_dialog = explain(
+            Agent::Antigravity,
+            concat!(
+                "↑/↓ Navigate · enter Select · esc Skip\n",
+                "esc to cancel\n",
+            ),
+        );
+        assert_eq!(question_dialog.state, AgentState::Blocked);
+        assert_eq!(
+            question_dialog.matched_rule.as_ref().map(|r| r.id.as_str()),
+            Some("question_prompt")
+        );
+
+        // Slash menu with "esc to cancel" stays idle (falls through without matching working).
+        let slash_menu = explain(
+            Agent::Antigravity,
+            concat!(
+                "/compact   Compact conversation\n",
+                "↑/↓ Navigate · enter Select · tab Complete\n",
+                "esc to cancel\n",
+            ),
+        );
+        assert_eq!(slash_menu.state, AgentState::Idle);
+        assert!(slash_menu.matched_rule.is_none());
+
+        // Idle prompt with "? for shortcuts" stays idle even if draft text mentions "esc to cancel".
+        let idle_prompt = explain(
+            Agent::Antigravity,
+            concat!(
+                "> note\n",
+                "esc to cancel\n",
+                "────────────────────────────────────────────────────────────\n",
+                "? for shortcuts · 1 task   auto · Gemini Neon · high\n",
+            ),
+        );
+        assert_eq!(idle_prompt.state, AgentState::Idle);
+        assert!(idle_prompt.matched_rule.is_none());
+    });
+}
