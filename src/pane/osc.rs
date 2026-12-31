@@ -1,8 +1,8 @@
-use std::borrow::Cow;
 use std::path::PathBuf;
 
 use tracing::info;
 
+use crate::detect::{parse_agent_label, AgentState, ProgramStatus};
 use crate::layout::PaneId;
 
 use super::terminal::GhosttyPaneCore;
@@ -64,8 +64,19 @@ fn is_ignored_string_intro(byte: u8) -> bool {
 impl DefaultColorOscTracker {
     pub(super) fn observe(&mut self, bytes: &[u8]) -> bool {
         let mut saw_default_color_set = false;
-
-        for &byte in bytes {
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            if matches!(
+                self.state,
+                DefaultColorOscTrackerState::Ground | DefaultColorOscTrackerState::IgnoreString
+            ) {
+                let Some(offset) = bytes[cursor..].iter().position(|&byte| byte == 0x1b) else {
+                    break;
+                };
+                cursor += offset;
+            }
+            let byte = bytes[cursor];
+            cursor += 1;
             match self.state {
                 DefaultColorOscTrackerState::Ground => {
                     if byte == 0x1b {
@@ -158,7 +169,20 @@ pub(super) struct DefaultColorEventTracker {
 
 impl DefaultColorEventTracker {
     pub(super) fn observe(&mut self, bytes: &[u8]) {
-        for (index, &byte) in bytes.iter().enumerate() {
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            if matches!(
+                self.state,
+                DefaultColorOscTrackerState::Ground | DefaultColorOscTrackerState::IgnoreString
+            ) {
+                let Some(offset) = bytes[cursor..].iter().position(|&byte| byte == 0x1b) else {
+                    break;
+                };
+                cursor += offset;
+            }
+            let index = cursor;
+            let byte = bytes[cursor];
+            cursor += 1;
             match self.state {
                 DefaultColorOscTrackerState::Ground => {
                     if byte == 0x1b {
@@ -347,8 +371,20 @@ enum OscStreamState {
 impl OscStreamCollector {
     const MAX_BODY_BYTES: usize = 4096;
 
-    fn observe(&mut self, bytes: &[u8], mut receive: impl FnMut(&[u8])) {
-        for &byte in bytes {
+    fn observe(&mut self, bytes: &[u8], mut receive: impl FnMut(&[u8], usize, bool)) {
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            if matches!(
+                self.state,
+                OscStreamState::Ground | OscStreamState::IgnoringString
+            ) {
+                let Some(offset) = bytes[cursor..].iter().position(|&byte| byte == 0x1b) else {
+                    break;
+                };
+                cursor += offset;
+            }
+            let byte = bytes[cursor];
+            cursor += 1;
             match self.state {
                 OscStreamState::Ground => {
                     if byte == 0x1b {
@@ -367,16 +403,16 @@ impl OscStreamCollector {
                     _ => self.state = OscStreamState::Ground,
                 },
                 OscStreamState::Body => match byte {
-                    0x07 => self.finish(&mut receive),
+                    0x07 => self.finish(cursor, true, &mut receive),
                     0x1b => self.state = OscStreamState::BodyEscape,
                     _ => self.push(byte),
                 },
                 OscStreamState::BodyEscape => match byte {
-                    b'\\' => self.finish(&mut receive),
+                    b'\\' => self.finish(cursor, false, &mut receive),
                     0x07 => {
                         self.push(0x1b);
                         if matches!(self.state, OscStreamState::Body) {
-                            self.finish(&mut receive);
+                            self.finish(cursor, true, &mut receive);
                         } else {
                             self.state = OscStreamState::Ground;
                         }
@@ -436,8 +472,13 @@ impl OscStreamCollector {
         }
     }
 
-    fn finish(&mut self, receive: &mut impl FnMut(&[u8])) {
-        receive(&self.body);
+    fn finish(
+        &mut self,
+        end_offset: usize,
+        bel: bool,
+        receive: &mut impl FnMut(&[u8], usize, bool),
+    ) {
+        receive(&self.body, end_offset, bel);
         self.body.clear();
         self.state = OscStreamState::Ground;
     }
@@ -461,33 +502,58 @@ pub(super) struct AgentOscStateTracker {
     latest_title: Option<String>,
     terminal_title: Option<String>,
     latest_progress: Option<String>,
+    status_queries: Vec<ProgramStatusQuery>,
+    status_reports: Vec<Option<ProgramStatus>>,
+}
+
+#[derive(Debug)]
+pub(super) struct ProgramStatusQuery {
+    pub(super) end_offset: usize,
+    pub(super) bel: bool,
 }
 
 impl AgentOscStateTracker {
-    pub(super) fn observe(&mut self, bytes: &[u8]) {
+    pub(super) fn observe(&mut self, bytes: &[u8]) -> bool {
         let (collector, latest_title, terminal_title, latest_progress) = (
             &mut self.collector,
             &mut self.latest_title,
             &mut self.terminal_title,
             &mut self.latest_progress,
         );
-        collector.observe(bytes, |body| {
+        let mut terminal_title_changed = false;
+        collector.observe(bytes, |body, end_offset, bel| {
             let Some((command, payload)) = parse_agent_osc_body(body) else {
                 return;
             };
             match command {
                 b"0" | b"2" => {
                     let title = sanitize_agent_osc_string(payload, AGENT_OSC_MAX_CHARS);
-                    *terminal_title = (!title.is_empty()).then_some(title.clone());
-                    *latest_title = (!title.is_empty()).then_some(title);
+                    let title = (!title.is_empty()).then_some(title);
+                    terminal_title_changed |= *terminal_title != title;
+                    *terminal_title = title.clone();
+                    *latest_title = title;
                 }
                 b"9" => {
                     *latest_progress =
                         Some(sanitize_agent_osc_string(payload, AGENT_OSC_MAX_CHARS));
                 }
+                b"7501" if payload == b"?" => {
+                    self.status_queries
+                        .push(ProgramStatusQuery { end_offset, bel });
+                }
+                b"7501" => self.status_reports.extend(parse_program_status(payload)),
                 _ => {}
             }
         });
+        terminal_title_changed
+    }
+
+    pub(super) fn take_status_queries(&mut self) -> Vec<ProgramStatusQuery> {
+        std::mem::take(&mut self.status_queries)
+    }
+
+    pub(super) fn take_status_reports(&mut self) -> Vec<Option<ProgramStatus>> {
+        std::mem::take(&mut self.status_reports)
     }
 
     pub(super) fn terminal_title(&self) -> Option<&str> {
@@ -520,6 +586,40 @@ impl AgentOscStateTracker {
         self.latest_title = None;
         self.latest_progress = None;
     }
+}
+
+// `Some(None)` is an explicit root clear. Absent and empty ids both address the root.
+fn parse_program_status(payload: &[u8]) -> Option<Option<ProgramStatus>> {
+    const MAX_PAYLOAD_BYTES: usize = 4096 - b"\x1b]7501;".len() - b"\x1b\\".len();
+    if payload.len() > MAX_PAYLOAD_BYTES || payload.iter().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let mut state = None;
+    let mut agent = None;
+    for pair in std::str::from_utf8(payload).ok()?.split(':') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.len() > 16 {
+            return None;
+        }
+        match key {
+            "id" if !value.is_empty() => return None,
+            "state" => state = Some(value),
+            "app" if value.len() > 32 => return None,
+            "app" => agent = parse_agent_label(value),
+            _ => {}
+        }
+    }
+    let state = match state? {
+        "working" => AgentState::Working,
+        "blocked" => AgentState::Blocked,
+        "idle" | "done" | "error" => AgentState::Idle,
+        "clear" => return Some(None),
+        _ => return None,
+    };
+    Some(Some(ProgramStatus { state, agent }))
 }
 
 /// Splits an OSC body at the first `;`, returning `(command, payload)`.
@@ -568,7 +668,7 @@ impl OscDebugTracker {
             return;
         }
         let (collector, pending) = (&mut self.collector, &mut self.pending);
-        collector.observe(bytes, |body| {
+        collector.observe(bytes, |body, _, _| {
             if let Some(event) = parse_osc_debug_event(body) {
                 pending.push(event);
             }
@@ -691,68 +791,6 @@ pub(super) fn current_transient_default_color_owner(shell_pid: u32) -> Option<u3
     (!foreground_job_is_shell(&job, shell_pid)).then_some(job.process_group_id)
 }
 
-fn foreground_job_uses_droid_scrollback_compat(job: &crate::platform::ForegroundJob) -> bool {
-    job.processes.iter().any(|process| {
-        process.name.eq_ignore_ascii_case("droid")
-            || process
-                .argv0
-                .as_deref()
-                .is_some_and(|argv0| argv0.eq_ignore_ascii_case("droid"))
-            || process.cmdline.as_deref().is_some_and(|cmdline| {
-                cmdline.eq_ignore_ascii_case("droid")
-                    || cmdline.starts_with("droid ")
-                    || cmdline.to_ascii_lowercase().contains("/droid")
-            })
-    })
-}
-
-pub(super) fn contains_scrollback_clear_sequence(bytes: &[u8]) -> bool {
-    bytes.windows(4).any(|window| window == b"\x1b[3J")
-        || bytes.windows(5).any(|window| window == b"\x1b[?3J")
-}
-
-fn strip_scrollback_clear_sequences<'a>(bytes: &'a [u8]) -> Cow<'a, [u8]> {
-    if !contains_scrollback_clear_sequence(bytes) {
-        return Cow::Borrowed(bytes);
-    }
-
-    let mut filtered = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let remaining = &bytes[index..];
-        if remaining.starts_with(b"\x1b[3J") {
-            index += 4;
-            continue;
-        }
-        if remaining.starts_with(b"\x1b[?3J") {
-            index += 5;
-            continue;
-        }
-        filtered.push(bytes[index]);
-        index += 1;
-    }
-
-    Cow::Owned(filtered)
-}
-
-pub(super) fn maybe_filter_primary_screen_scrollback_clear<'a>(
-    bytes: &'a [u8],
-    alternate_screen: bool,
-    foreground_job: Option<&crate::platform::ForegroundJob>,
-) -> Cow<'a, [u8]> {
-    // Droid redraws its primary-screen TUI with CSI 3 J, which erases pane
-    // scrollback inside herdr. Keep the hack scoped to Droid on the primary
-    // screen so normal terminal clear-history behavior still works elsewhere.
-    if alternate_screen
-        || !contains_scrollback_clear_sequence(bytes)
-        || !foreground_job.is_some_and(foreground_job_uses_droid_scrollback_compat)
-    {
-        return Cow::Borrowed(bytes);
-    }
-
-    strip_scrollback_clear_sequences(bytes)
-}
-
 #[cfg(target_os = "macos")]
 pub(super) fn should_restore_host_terminal_theme(
     owner_pgid: u32,
@@ -864,6 +902,59 @@ pub(super) fn restore_host_terminal_theme_if_needed(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bulk_osc_scans_match_bytewise_state_and_response_offsets() {
+        use super::*;
+        let mut input = b"text\x1b_Gm=1;".to_vec();
+        input.extend(std::iter::repeat_n(b'A', 8192));
+        input.extend_from_slice(b"\x1b\\\x1b]10;?\x07\x1b]11;red\x1b\\\x1bPignored");
+        input.extend(0u8..=255);
+        input.extend_from_slice(b"\x1b\\\x1b]12;");
+        input.extend(std::iter::repeat_n(b'B', 4200));
+        input.extend_from_slice(b"\x07\x1b]10;?\x1b\\\x1b]11;?\x07\x1b");
+        for chunk_size in [1, 2, 3, 17, 4096, input.len()] {
+            let mut bulk = DefaultColorOscTracker::default();
+            let mut scalar = DefaultColorOscTracker::default();
+            let mut bulk_events = DefaultColorEventTracker::default();
+            let mut scalar_events = DefaultColorEventTracker::default();
+            let mut bulk_stream = OscStreamCollector::default();
+            let mut scalar_stream = OscStreamCollector::default();
+            for chunk in input.chunks(chunk_size) {
+                let changed = bulk.observe(chunk);
+                let mut scalar_changed = false;
+                let mut expected_events = Vec::new();
+                let mut expected_bodies = Vec::new();
+                for (offset, byte) in chunk.iter().enumerate() {
+                    let byte = std::slice::from_ref(byte);
+                    scalar_changed |= scalar.observe(byte);
+                    scalar_events.observe(byte);
+                    expected_events.extend(scalar_events.drain_pending().into_iter().map(
+                        |mut event| {
+                            event.end_offset += offset;
+                            event
+                        },
+                    ));
+                    scalar_stream.observe(byte, |body, _, _| expected_bodies.push(body.to_vec()));
+                }
+                bulk_events.observe(chunk);
+                let mut bodies = Vec::new();
+                bulk_stream.observe(chunk, |body, _, _| bodies.push(body.to_vec()));
+                assert_eq!(changed, scalar_changed);
+                assert_eq!((bulk.state, &bulk.body), (scalar.state, &scalar.body));
+                assert_eq!(bulk_events.drain_pending(), expected_events);
+                assert_eq!(
+                    (bulk_events.state, &bulk_events.body),
+                    (scalar_events.state, &scalar_events.body)
+                );
+                assert_eq!(bodies, expected_bodies);
+                assert_eq!(
+                    (bulk_stream.state, &bulk_stream.body),
+                    (scalar_stream.state, &scalar_stream.body)
+                );
+            }
+        }
+    }
+
     use tokio::sync::mpsc;
 
     use super::*;
@@ -929,9 +1020,11 @@ mod tests {
 
         collector.observe(
             b"\x1bPignored\x1b]0;not-osc\x07\x1b\\\x1b]9;a\x1b",
-            |body| bodies.push(body.to_vec()),
+            |body, _, _| bodies.push(body.to_vec()),
         );
-        collector.observe(b"\x1b\\\x1b]2;b\x1b\x07", |body| bodies.push(body.to_vec()));
+        collector.observe(b"\x1b\\\x1b]2;b\x1b\x07", |body, _, _| {
+            bodies.push(body.to_vec())
+        });
 
         assert_eq!(bodies, vec![b"9;a\x1b".to_vec(), b"2;b\x1b".to_vec()]);
     }
@@ -1344,81 +1437,6 @@ mod tests {
             tracked_default_color_events(tracker.drain_pending()),
             vec![DefaultColorEvent::Query(DefaultColorQuery::Background)]
         );
-    }
-
-    #[test]
-    fn droid_scrollback_compat_matches_process_name_and_cmdline() {
-        let name_only = crate::platform::ForegroundJob {
-            process_group_id: 42,
-            processes: vec![crate::platform::ForegroundProcess {
-                pid: 42,
-                name: "droid".to_string(),
-                argv0: None,
-                argv: Some(vec![
-                    "/opt/factory/droid".to_string(),
-                    "--resume".to_string(),
-                ]),
-                cmdline: Some("/opt/factory/droid --resume".to_string()),
-            }],
-        };
-        assert!(foreground_job_uses_droid_scrollback_compat(&name_only));
-
-        let cmdline_only = crate::platform::ForegroundJob {
-            process_group_id: 42,
-            processes: vec![crate::platform::ForegroundProcess {
-                pid: 42,
-                name: "bun".to_string(),
-                argv0: Some("bun".to_string()),
-                argv: Some(vec![
-                    "bun".to_string(),
-                    "/home/can/.local/bin/droid".to_string(),
-                    "--resume".to_string(),
-                ]),
-                cmdline: Some("/home/can/.local/bin/droid --resume".to_string()),
-            }],
-        };
-        assert!(foreground_job_uses_droid_scrollback_compat(&cmdline_only));
-
-        let shell = shell_job(7);
-        assert!(!foreground_job_uses_droid_scrollback_compat(&shell));
-    }
-
-    #[test]
-    fn strip_scrollback_clear_sequences_removes_ed3_only() {
-        let filtered = strip_scrollback_clear_sequences(b"a\x1b[3Jb\x1b[?3Jc\x1b[2Jd");
-        assert_eq!(filtered.as_ref(), b"abc\x1b[2Jd");
-    }
-
-    #[test]
-    fn primary_screen_droid_compat_ignores_scrollback_clear_only_for_droid() {
-        let droid_job = crate::platform::ForegroundJob {
-            process_group_id: 42,
-            processes: vec![crate::platform::ForegroundProcess {
-                pid: 42,
-                name: "droid".to_string(),
-                argv0: Some("droid".to_string()),
-                argv: Some(vec!["droid".to_string()]),
-                cmdline: Some("droid".to_string()),
-            }],
-        };
-
-        let filtered = maybe_filter_primary_screen_scrollback_clear(
-            b"\x1b[3J\x1b[2J",
-            false,
-            Some(&droid_job),
-        );
-        assert_eq!(filtered.as_ref(), b"\x1b[2J");
-
-        let shell = maybe_filter_primary_screen_scrollback_clear(
-            b"\x1b[3J\x1b[2J",
-            false,
-            Some(&shell_job(7)),
-        );
-        assert_eq!(shell.as_ref(), b"\x1b[3J\x1b[2J");
-
-        let alternate =
-            maybe_filter_primary_screen_scrollback_clear(b"\x1b[3J\x1b[2J", true, Some(&droid_job));
-        assert_eq!(alternate.as_ref(), b"\x1b[3J\x1b[2J");
     }
 
     #[test]

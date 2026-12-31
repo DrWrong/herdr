@@ -21,6 +21,23 @@ impl HostAppearance {
 }
 
 impl RgbColor {
+    pub(crate) fn contrast_ratio(self, other: Self) -> f64 {
+        fn luminance(color: RgbColor) -> f64 {
+            let channel = |value: u8| {
+                let value = f64::from(value) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+        }
+        let a = luminance(self);
+        let b = luminance(other);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
     pub fn inferred_appearance(self) -> HostAppearance {
         let luminance = u32::from(self.r) * 299 + u32::from(self.g) * 587 + u32::from(self.b) * 114;
         if luminance >= 128_000 {
@@ -79,12 +96,14 @@ impl TerminalTheme {
     }
 }
 
-pub fn host_terminal_theme_query_sequence() -> String {
+pub fn host_terminal_theme_query_sequence(include_palette: bool) -> String {
     use std::fmt::Write as _;
 
     let mut sequence = String::from(HOST_COLOR_QUERY_SEQUENCE);
-    for index in 0..=u8::MAX {
-        let _ = write!(sequence, "\x1b]4;{index};?\x1b\\");
+    if include_palette {
+        for index in 0..=u8::MAX {
+            let _ = write!(sequence, "\x1b]4;{index};?\x1b\\");
+        }
     }
     sequence
 }
@@ -218,11 +237,16 @@ mod tests {
             ))
         );
 
-        let query = host_terminal_theme_query_sequence();
+        let query = host_terminal_theme_query_sequence(true);
         assert!(query.starts_with(HOST_COLOR_QUERY_SEQUENCE));
         assert!(query.contains("\x1b]4;0;?\x1b\\"));
         assert!(query.ends_with("\x1b]4;255;?\x1b\\"));
         assert_eq!(query.matches("\x1b]4;").count(), 256);
+
+        assert_eq!(
+            host_terminal_theme_query_sequence(false),
+            HOST_COLOR_QUERY_SEQUENCE
+        );
     }
 
     #[test]
