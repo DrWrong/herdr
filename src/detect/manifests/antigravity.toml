@@ -33,7 +33,7 @@ aliases = ["antigravity", "antigravity-cli"]
 id = "permission_prompt"
 state = "blocked"
 priority = 300
-region = "bottom_non_empty_lines(2)"
+region = "bottom_non_empty_lines(3)"
 visible_blocker = true
 contains = ["navigate", "tab amend"]
 
@@ -41,7 +41,7 @@ contains = ["navigate", "tab amend"]
 id = "question_prompt"
 state = "blocked"
 priority = 290
-region = "bottom_non_empty_lines(2)"
+region = "bottom_non_empty_lines(3)"
 visible_blocker = true
 contains = ["navigate", "esc skip"]
 
@@ -67,6 +67,18 @@ any = [
 ]
 
 [[rules]]
+id = "idle_footer"
+state = "idle"
+priority = 120
+region = "after_last_horizontal_rule"
+visible_idle = true
+line_regex = ['^\s*\? for shortcuts\b']
+not = [
+  { line_regex = ['^\s*(?:─{3,}\s*)?esc to cancel\b'] },
+  { line_regex = ['^\s*press ↑ to edit queued messages\b'] },
+]
+
+[[rules]]
 id = "esc_cancel_footer_working"
 state = "working"
 priority = 110
@@ -74,7 +86,6 @@ region = "bottom_non_empty_lines(3)"
 visible_working = true
 line_regex = ['^\s*(?:─{3,}\s*)?esc to cancel\b']
 not = [
-  { contains = ["? for shortcuts"] },
   { contains = ["navigate", "tab complete"] },
   { contains = ["navigate", "enter select"] },
   { contains = ["navigate", "enter confirm"] },
@@ -88,7 +99,6 @@ region = "bottom_non_empty_lines(3)"
 visible_working = true
 line_regex = ['^\s*press ↑ to edit queued messages\b']
 not = [
-  { contains = ["? for shortcuts"] },
   { contains = ["navigate", "tab complete"] },
   { contains = ["navigate", "enter select"] },
   { contains = ["navigate", "enter confirm"] },

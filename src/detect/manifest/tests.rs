@@ -1521,12 +1521,64 @@ fn antigravity_manifest_detects_standalone_esc_cancel_queued_footer_and_multilin
             Some("spinner_working")
         );
 
-        // Dialogs outrank working footer rules and remain blocked.
+        // Same-line border + "esc to cancel" stays working.
+        let same_line_esc = explain(
+            Agent::Antigravity,
+            "───────────────────────────────── esc to cancel   auto\n",
+        );
+        assert_eq!(same_line_esc.state, AgentState::Working);
+        assert_eq!(
+            same_line_esc.matched_rule.as_ref().map(|r| r.id.as_str()),
+            Some("esc_cancel_footer_working")
+        );
+
+        // Multiline draft containing "? for shortcuts" inside the prompt box must not
+        // suppress an active "esc to cancel" or queued-messages footer below the divider.
+        let draft_mentions_shortcuts_esc = explain(
+            Agent::Antigravity,
+            concat!(
+                "────────────────────────────────────────────────────────────\n",
+                "> check why the idle line says\n",
+                "? for shortcuts\n",
+                "────────────────────────────────────────────────────────────\n",
+                "esc to cancel   auto · Gemini Neon · high\n",
+            ),
+        );
+        assert_eq!(draft_mentions_shortcuts_esc.state, AgentState::Working);
+        assert_eq!(
+            draft_mentions_shortcuts_esc
+                .matched_rule
+                .as_ref()
+                .map(|r| r.id.as_str()),
+            Some("esc_cancel_footer_working")
+        );
+
+        let draft_mentions_shortcuts_queued = explain(
+            Agent::Antigravity,
+            concat!(
+                "────────────────────────────────────────────────────────────\n",
+                "> check why the idle line says\n",
+                "? for shortcuts\n",
+                "────────────────────────────────────────────────────────────\n",
+                "press ↑ to edit queued messages   auto · Gemini Neon · high\n",
+            ),
+        );
+        assert_eq!(draft_mentions_shortcuts_queued.state, AgentState::Working);
+        assert_eq!(
+            draft_mentions_shortcuts_queued
+                .matched_rule
+                .as_ref()
+                .map(|r| r.id.as_str()),
+            Some("queued_messages_footer_working")
+        );
+
+        // Dialogs outrank working footer rules and remain blocked, even with a queued row below.
         let permission_dialog = explain(
             Agent::Antigravity,
             concat!(
                 "↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n",
                 "esc to cancel\n",
+                "press ↑ to edit queued messages\n",
             ),
         );
         assert_eq!(permission_dialog.state, AgentState::Blocked);
@@ -1543,6 +1595,7 @@ fn antigravity_manifest_detects_standalone_esc_cancel_queued_footer_and_multilin
             concat!(
                 "↑/↓ Navigate · enter Select · esc Skip\n",
                 "esc to cancel\n",
+                "press ↑ to edit queued messages\n",
             ),
         );
         assert_eq!(question_dialog.state, AgentState::Blocked);
@@ -1563,10 +1616,14 @@ fn antigravity_manifest_detects_standalone_esc_cancel_queued_footer_and_multilin
         assert_eq!(slash_menu.state, AgentState::Idle);
         assert!(slash_menu.matched_rule.is_none());
 
-        // Idle prompt with "? for shortcuts" stays idle even if draft text mentions "esc to cancel".
+        // Idle prompt with "? for shortcuts" overrides both draft "esc to cancel" text and
+        // historical braille spinner text within the last 12 lines.
         let idle_prompt = explain(
             Agent::Antigravity,
             concat!(
+                "Previous output quoted:\n",
+                "⠋ 3/7 steps\n",
+                "────────────────────────────────────────────────────────────\n",
                 "> note\n",
                 "esc to cancel\n",
                 "────────────────────────────────────────────────────────────\n",
@@ -1574,6 +1631,10 @@ fn antigravity_manifest_detects_standalone_esc_cancel_queued_footer_and_multilin
             ),
         );
         assert_eq!(idle_prompt.state, AgentState::Idle);
-        assert!(idle_prompt.matched_rule.is_none());
+        assert_eq!(
+            idle_prompt.matched_rule.as_ref().map(|r| r.id.as_str()),
+            Some("idle_footer")
+        );
+        assert!(idle_prompt.visible_idle);
     });
 }
