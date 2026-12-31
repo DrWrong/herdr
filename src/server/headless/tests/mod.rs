@@ -6452,6 +6452,48 @@ fn client_shell_streams_focused_pane_report_all_demand() {
     });
 }
 
+#[test]
+fn client_shell_keeps_host_ime_compatible_for_event_type_modify_other_keys_panes() {
+    with_terminal_session_test_server(|server, _other_terminal_id, terminal_id, _pane_id| {
+        let (client_tx, client_control_rx, _client_rx) = test_client_writer();
+        server.clients.insert(
+            1,
+            ClientConnection::new(
+                (80, 24),
+                crate::kitty_graphics::HostCellSize::default(),
+                1,
+                RenderEncoding::SemanticFrame,
+                Some(client_tx),
+            ),
+        );
+        server.app.state.active = Some(0);
+        // Pi enables Kitty event-types + alternate-keys (flags 7) together with
+        // modifyOtherKeys level 2 without asking for REPORT_ALL_KEYS.
+        let runtime = server
+            .runtime_for_terminal_id_string(&terminal_id)
+            .expect("focused runtime");
+        runtime.test_process_pty_bytes(b"\x1b[>7u\x1b[>4;2m");
+        assert_eq!(
+            runtime.keyboard_protocol(),
+            crate::input::KeyboardProtocol::Kitty { flags: 7 }
+        );
+        assert!(runtime.keyboard_protocol().reports_event_types());
+        assert!(!runtime.keyboard_protocol().reports_all_keys());
+        assert_eq!(runtime.modify_other_keys_level(), 2);
+
+        server.stream_direct_terminal_keyboard_mode();
+
+        assert!(matches!(
+            read_server_message(
+                client_control_rx
+                    .recv_timeout(Duration::from_millis(100))
+                    .expect("shell keyboard mode message")
+            ),
+            ServerMessage::ClientShellKeyboardReportAll { enabled: false }
+        ));
+    });
+}
+
 #[tokio::test]
 async fn client_shell_release_cleanup_does_not_promote_and_survives_disconnect() {
     let mut server = test_headless_server();

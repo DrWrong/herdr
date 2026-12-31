@@ -346,6 +346,7 @@ impl KeyboardProtocol {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reports_event_types(self) -> bool {
         matches!(self, Self::Kitty { flags } if flags & 0b0000_0010 != 0)
     }

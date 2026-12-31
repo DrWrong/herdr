@@ -185,15 +185,14 @@ impl HeadlessServer {
             .iter()
             .filter(|(_, client)| client.is_shell_client())
             .map(|(&client_id, client)| {
+                // Mirror only an explicit inner report-all request. Promoting the host
+                // merely because an event-type pane also enables modifyOtherKeys turns
+                // ordinary composition into physical key escape sequences and can
+                // suppress the IME commit entirely.
                 let report_all = client.shell_surface_active
                     && self
                         .shell_focused_runtime(client_id)
-                        .is_some_and(|(runtime, _)| {
-                            let protocol = runtime.keyboard_protocol();
-                            protocol.reports_all_keys()
-                                || (protocol.reports_event_types()
-                                    && runtime.modify_other_keys_level() > 0)
-                        });
+                        .is_some_and(|(runtime, _)| runtime.keyboard_protocol().reports_all_keys());
                 (client_id, report_all)
             })
             .collect::<Vec<_>>();

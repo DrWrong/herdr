@@ -1270,6 +1270,34 @@ async fn ime_committed_text_reaches_every_pane_mode_exactly_once() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+async fn pi_event_type_modify_other_keys_preserves_ime_commits_and_releases() {
+    let mut herdr = HerdrPath::new(HostProfile::Kitty, b"\x1b[>7u\x1b[>4;2m");
+    assert!(!herdr.host_reports_all);
+
+    let committed = herdr
+        .feed("你".as_bytes())
+        .expect("IME commit reaches pane");
+    assert_eq!(committed, "你".as_bytes());
+
+    let pressed = herdr.feed(b"j").expect("printable press reaches pane");
+    assert_eq!(pressed, b"j");
+    let released = herdr
+        .feed(b"\x1b[106;1:3u")
+        .expect("printable release reaches event-type pane");
+    assert_eq!(released, b"\x1b[106;1:3u");
+
+    // Losing focus after an IME commit must not emit synthetic release reports.
+    let _ = herdr.feed("好".as_bytes()).expect("second IME commit");
+    let after = herdr.feed(b"\x1b[O").unwrap_or_default();
+    assert!(
+        !String::from_utf8_lossy(&after).contains(":3u"),
+        "focus loss sent {}",
+        show(&after)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 async fn lab_kitty_function_keys_reach_the_pane() {
     // #4403, recorded from kitty 0.47.1 through real key presses: with Herdr's
     // keyboard flags pushed, unmodified F1, F2 and F4 arrive as bare CSI P/Q/S.
